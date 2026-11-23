@@ -149,6 +149,11 @@ class RdwInputs:
             (end, "window", name): text
             for end in _ENDS
             for name, text in START_CONSTRAINT.items()
+        } | {
+            # A mirror starts at the same wavelength, so its one required row that is
+            # not always shown has a value; its LIDT is for the person to give.
+            (end, "damage", "wavelength_ref"): START_CONSTRAINT["wavelength_ref"]
+            for end in _ENDS
         }
         terms: Sequence[Mapping[str, object]] = options["soliton_terms"]  # pyright: ignore[reportAssignmentType]
         self.soliton_term: str = next(str(t["name"]) for t in terms if t["default"])
@@ -571,22 +576,16 @@ def decode_space_reply(reply: Mapping[str, object]) -> DecodedSpace:
 
 _DASH: Final = "—"
 _POINT_ROWS: Final[tuple[tuple[str, str, str, float], ...]] = (
-    # key, label, display unit, factor from the reply's unit
+    # key, label, display unit, factor from the reply's unit. In reading order: the
+    # numbers that matter most first (_LEAD), then the point and its lengths, then
+    # the limits, then the detail.
+    ("l_fiss", "Fission length", "m", 1.0),
+    ("n", "Soliton order", "", 1.0),
+    ("pressure", "Pressure", "bar", 1.0),
+    ("intensity", "Peak intensity", "W/cm^2", 1e-4),
     ("radius", "Core radius", "um", 1e6),
     ("energy", "Pulse energy", "uJ", 1e6),
-    ("pressure", "Pressure", "bar", 1.0),
-    ("density", "Density", "cm^-3", 1e-6),
-    ("rho_a2", "Density x radius^2", "m^-1", 1.0),
-    ("dbeta_nl", "Soliton phase term", "1/m", 1.0),
-    ("n", "Soliton order", "", 1.0),
-    ("n_min", "Soliton order, lower limit", "", 1.0),
-    ("n_max", "Soliton order, upper limit", "", 1.0),
-    ("ratio_loss", "Loss ratio", "", 1.0),
-    ("ratio_fiss", "Length ratio", "", 1.0),
-    ("ratio_nmin", "Order ratio N_min/N", "", 1.0),
-    ("ratio_nmax", "Order ratio N/N_max", "", 1.0),
-    ("l_fiss", "Fission length", "m", 1.0),
-    ("l_loss", "Loss length", "m", 1.0),
+    ("total_length", "Total length", "m", 1.0),
     ("hcf_length", "HCF length needed (S_fiss x L_fiss)", "m", 1.0),
     ("available_length", "Available length", "m", 1.0),
     ("d_in", "Input distance", "m", 1.0),
@@ -595,16 +594,27 @@ _POINT_ROWS: Final[tuple[tuple[str, str, str, float], ...]] = (
     ("window_thickness_out", "Output window thickness", "mm", 1e3),
     ("mirror_beam_radius_in", "Input mirror beam radius", "mm", 1e3),
     ("mirror_beam_radius_out", "Output mirror beam radius", "mm", 1e3),
-    ("total_length", "Total length", "m", 1.0),
+    ("l_loss", "Loss length", "m", 1.0),
+    ("n_min", "Soliton order, lower limit", "", 1.0),
+    ("n_max", "Soliton order, upper limit", "", 1.0),
+    ("ratio_loss", "Loss ratio", "", 1.0),
+    ("ratio_fiss", "Length ratio", "", 1.0),
+    ("ratio_nmin", "Order ratio N_min/N", "", 1.0),
+    ("ratio_nmax", "Order ratio N/N_max", "", 1.0),
+    ("density", "Density", "cm^-3", 1e-6),
+    ("rho_a2", "Density x radius^2", "m^-1", 1.0),
+    ("dbeta_nl", "Soliton phase term", "1/m", 1.0),
     ("p0", "Peak power", "GW", 1e-9),
     ("gamma", "Nonlinear coefficient", "1/(W m)", 1.0),
-    ("intensity", "Peak intensity", "W/cm^2", 1e-4),
     ("i_crit", "Critical intensity", "W/cm^2", 1e-4),
     ("i_supp", "Barrier-suppression intensity", "W/cm^2", 1e-4),
     ("zdw", "Zero-dispersion wavelength", "nm", 1e9),
     ("beta2", "GVD at the pump", "fs^2/mm", 1e27),
     ("rdw_check", "Phase-matched wavelength (check)", "nm", 1e9),
 )
+
+_LEAD: Final = 4
+"""How many rows of :data:`_POINT_ROWS` lead the readout, before *Allowed*."""
 
 
 def _row(
@@ -640,9 +650,10 @@ def decode_point_reply(reply: Mapping[str, object]) -> dict[str, object]:
     -------
     dict
         ``rows``: dicts ``key``, ``label``, ``unit``, ``value`` (scaled float, or
-        ``None``) and ``text`` (what to show), led by ``allowed`` (``Allowed``:
-        ``yes`` or ``no``) if the reply has it; then the rows ``flags`` (the names of
-        the masks set at the point, or ``none``) and, if the reply has it,
+        ``None``) and ``text`` (what to show): the fission length, soliton order,
+        pressure and peak intensity, then ``allowed`` (``Allowed``: ``yes`` or
+        ``no``) if the reply has it, then the rest; then the rows ``flags`` (the names
+        of the masks set at the point, or ``none``) and, if the reply has it,
         ``rdw_check_note``. ``allowed``: the reply's (``None`` without one).
         ``outside``: the ratios at 1 or more at a point that is not allowed, as
         words for a sentence (``"length ratio ≥ 1"``); empty otherwise.
@@ -652,11 +663,13 @@ def decode_point_reply(reply: Mapping[str, object]) -> dict[str, object]:
     """
     rows: list[dict[str, object]] = []
     allowed = reply.get("allowed")
-    if allowed is not None:
-        rows.append(
-            _row("allowed", "Allowed", "", bool(allowed), "yes" if allowed else "no")
-        )
-    for key, label, unit, factor in _POINT_ROWS:
+    for position, (key, label, unit, factor) in enumerate(_POINT_ROWS):
+        if position == _LEAD and allowed is not None:
+            rows.append(
+                _row(
+                    "allowed", "Allowed", "", bool(allowed), "yes" if allowed else "no"
+                )
+            )
         if key not in reply:
             continue
         raw = reply[key]

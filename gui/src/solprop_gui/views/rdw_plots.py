@@ -71,6 +71,12 @@ LEVELS: Final = (0.0, 2.0)
 MASKED: Final = (150, 150, 150, 255)
 """The grey of a cell with no solution: no hue of the colour map comes near it."""
 
+_GRID: Final = 2
+"""The panels sit in a grid this many panels on a side."""
+
+_BOTTOM_AXIS_HEIGHT: Final = 36
+"""Pixels under every panel: room for the bottom row's numbers and label."""
+
 _LEFT_AXIS_WIDTH: Final = 56
 """Pixels of left margin on every panel: room for the first one's numbers and label."""
 
@@ -247,11 +253,12 @@ class RdwPlots(QWidget):
         self.view.setBackground("w")
         self.view.ci.layout.setContentsMargins(0, 4, 0, 0)  # pyright: ignore[reportAttributeAccessIssue]
         self.view.ci.layout.setHorizontalSpacing(6)  # pyright: ignore[reportAttributeAccessIssue]
-        self.view.setMinimumHeight(240)
+        self.view.setMinimumHeight(320)
         column.addWidget(self.view, 1)
-        for column_index in range(len(PANELS)):
+        for index in range(_GRID):
             # Equal stretch: otherwise a column's share follows its title's width.
-            self.view.ci.layout.setColumnStretchFactor(column_index, 1)  # pyright: ignore[reportAttributeAccessIssue]
+            self.view.ci.layout.setColumnStretchFactor(index, 1)  # pyright: ignore[reportAttributeAccessIssue]
+            self.view.ci.layout.setRowStretchFactor(index, 1)  # pyright: ignore[reportAttributeAccessIssue]
         self.plots: list[pg.PlotItem] = []
         self.images: list[pg.ImageItem] = []
         self.outlines: list[pg.PlotDataItem] = []
@@ -273,7 +280,7 @@ class RdwPlots(QWidget):
         axis.setTextPen(pg.mkPen(GREY))
         axis.setTickFont(_font())
         axis.setLabel("Ratio to limit", **_LABEL)
-        self.view.ci.addItem(self.bar, row=0, col=len(PANELS))
+        self.view.ci.addItem(self.bar, row=0, col=_GRID, rowspan=_GRID)
         self.caption = QLabel(
             "Each panel: the design's value over its limit; below 1 is inside it. "
             f'<span style="color: rgb{MASKED[:3]};">■</span> Grey: no solution '
@@ -292,7 +299,8 @@ class RdwPlots(QWidget):
 
     def _add_panel(self, index: int, title: str) -> None:
         """Make one panel, linked to the first."""
-        plot = self.view.ci.addPlot(row=0, col=index)
+        row, column = divmod(index, _GRID)
+        plot = self.view.ci.addPlot(row=row, col=column)
         plot.setTitle(title, color=INK, size="10pt")
         plot.setPreferredWidth(300.0)  # the same for all, so the stretch shares equally
         plot.hideButtons()
@@ -310,16 +318,22 @@ class RdwPlots(QWidget):
                 axis.setStyle(showValues=False, tickLength=0)
             else:
                 axis.setStyle(tickLength=-4, tickTextOffset=3)
-        plot.getAxis("bottom").setLabel("Core radius (µm)", **_LABEL)
-        if index == 0:
+        if row == _GRID - 1:
+            plot.getAxis("bottom").setLabel("Core radius (µm)", **_LABEL)
+        else:
+            plot.getAxis("bottom").setStyle(showValues=False)
+        if column == 0:
             plot.getAxis("left").setLabel("Pulse energy (µJ)", **_LABEL)
         else:
             plot.getAxis("left").setStyle(showValues=False)
+        if index:
             box.setXLink(self.plots[0].getViewBox())
             box.setYLink(self.plots[0].getViewBox())
-        # The same left margin on every panel, so the four plot areas are equally wide:
-        # only the first shows numbers and a label, the others keep the room blank.
+        # The same margins on every panel, so the four plot areas are equally big: only
+        # the left column shows energy numbers and a label and only the bottom row
+        # radius ones; the other panels keep the room blank.
         plot.getAxis("left").setWidth(_LEFT_AXIS_WIDTH)
+        plot.getAxis("bottom").setHeight(_BOTTOM_AXIS_HEIGHT)
         image = pg.ImageItem(axisOrder="row-major")
         plot.addItem(image)
         outline = pg.PlotDataItem(connect="pairs", pen=pg.mkPen("k", width=1.6))

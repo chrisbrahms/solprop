@@ -5,9 +5,9 @@
 """Design an RDW system: the design space of a capillary, its region, and one point.
 
 The inputs (gas, target and pump wavelengths, duration, length, the constraint at each
-end, the safety factors) are on the left; the four ratio panels of the design space,
-with the allowed region outlined, are on the right, and below them the numbers of a
-picked point. The form is built from the kernel's ``rdw_space_options`` reply, so its
+end, the safety factors) are on the left, above the numbers of a picked point; the four
+ratio panels of the design space, in a 2x2 grid with the allowed region outlined, are
+on the right. The form is built from the kernel's ``rdw_space_options`` reply, so its
 fields, units and defaults are solprop's.
 
 Every edit asks again, live. After :data:`_DEBOUNCE_MS` of rest the stage asks for a
@@ -26,6 +26,7 @@ from typing import Final
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -34,8 +35,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QScrollArea,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -71,8 +74,14 @@ FULL: Final = 512
 _SPACE_KEY: Final = "rdw-space"
 _POINT_KEY: Final = "rdw-point"
 
-_READOUT_COLUMNS: Final = 3
-"""How many (quantity, value) column pairs the readout has."""
+_TIP_KEYS: Final = ("l_fiss", "n", "pressure")
+"""The rows of the point reply the click's tooltip shows."""
+
+_TIP_MS: Final = 8000
+"""How long the click's tooltip stays, ms."""
+
+_SETTINGS_WIDTH: Final = 360
+"""The settings column's starting width, px; the splitter handle moves it."""
 
 
 class RdwStage(QWidget):
@@ -137,6 +146,7 @@ class RdwStage(QWidget):
         self._rest.setSingleShot(True)
         self._rest.setInterval(_REST_MS)
         self._rest.timeout.connect(self._ask_full)
+        self._click_at = QCursor.pos()
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
@@ -144,15 +154,7 @@ class RdwStage(QWidget):
         self.form.edited.connect(self._edited)
         self.form.said.connect(self._say)
         self.form.hold_toggled.connect(self._hold_toggled)
-        scroll = QScrollArea()
-        scroll.setObjectName("sheetScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(self.form)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(440)
-        row.addWidget(scroll)
-        row.addWidget(self._make_right(), 1)
+        row.addWidget(self._make_columns())
         bridge.replied.connect(self._on_reply)
 
     # ------------------------------------------------------------------ the layout
@@ -175,36 +177,57 @@ class RdwStage(QWidget):
         column.addLayout(top)
         self.plots = RdwPlots()
         self.plots.point_picked.connect(self.pick)
-        column.addWidget(self.plots, 3)
+        column.addWidget(self.plots, 1)
         self.notes = named_label("", "pageNote")
         self.notes.setWordWrap(True)
         self.notes.hide()
         column.addWidget(self.notes)
-        self.readout = QTableWidget(0, 2 * _READOUT_COLUMNS)
-        self.readout.setObjectName("rdw-readout")
-        self.readout.verticalHeader().hide()
-        self.readout.setHorizontalHeaderLabels(
-            ["Picked point", "Value"] * _READOUT_COLUMNS
-        )
-        self.readout.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.readout.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.readout.setShowGrid(False)
-        self.readout.verticalHeader().setDefaultSectionSize(20)
-        header = self.readout.horizontalHeader()
-        for index in range(2 * _READOUT_COLUMNS):
-            header.setSectionResizeMode(
-                index,
-                QHeaderView.ResizeMode.ResizeToContents
-                if index % 2 == 0
-                else QHeaderView.ResizeMode.Stretch,
-            )
-        column.addWidget(self.readout, 2)
         self.recipe_note = named_label(
             "Click a cell of a panel to read its design.", "pageNote"
         )
         self.recipe_note.setWordWrap(True)
         column.addWidget(self.recipe_note)
         return right
+
+    def _make_columns(self) -> QSplitter:
+        """Make the settings above the picked point's numbers, beside the panels."""
+        scroll = QScrollArea()
+        scroll.setObjectName("sheetScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(self.form)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Left: the settings above the picked point's numbers, each scrolling on its
+        # own, the border between them movable; right: the panels.
+        left = QSplitter(Qt.Orientation.Vertical)
+        left.setChildrenCollapsible(False)
+        left.addWidget(scroll)
+        left.addWidget(self._make_readout())
+        left.setSizes([60, 40])  # settings above, the point's numbers below
+        across = QSplitter(Qt.Orientation.Horizontal)
+        across.setChildrenCollapsible(False)
+        across.addWidget(left)
+        across.addWidget(self._make_right())
+        across.setStretchFactor(0, 0)
+        across.setStretchFactor(1, 1)
+        across.setSizes([_SETTINGS_WIDTH, 10 * _SETTINGS_WIDTH])
+        return across
+
+    def _make_readout(self) -> QTableWidget:
+        """Make the table of the picked point's numbers: quantity and value."""
+        self.readout = QTableWidget(0, 2)
+        self.readout.setObjectName("rdw-readout")
+        self.readout.verticalHeader().hide()
+        self.readout.setHorizontalHeaderLabels(["Picked point", "Value"])
+        self.readout.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.readout.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.readout.setShowGrid(False)
+        self.readout.verticalHeader().setDefaultSectionSize(22)
+        header = self.readout.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.readout.setMinimumHeight(110)
+        return self.readout
 
     # ------------------------------------------------------------------ the inputs
 
@@ -325,6 +348,7 @@ class RdwStage(QWidget):
             Pulse energy, J.
         """
         self._pick = (radius, energy)
+        self._click_at = QCursor.pos()
         self.plots.set_point(radius, energy)
         self._ask_point()
 
@@ -413,9 +437,8 @@ class RdwStage(QWidget):
         """Fill the readout with a point's numbers, and take its recipe."""
         decoded = decode_point_reply(value)
         rows: Sequence[Mapping[str, object]] = decoded["rows"]  # pyright: ignore[reportAssignmentType]
-        per_column = math.ceil(len(rows) / _READOUT_COLUMNS)
         self.readout.clearContents()
-        self.readout.setRowCount(per_column)
+        self.readout.setRowCount(len(rows))
         for index, row in enumerate(rows):
             unit = pretty(str(row["unit"])) if row["unit"] else ""
             text = (
@@ -423,26 +446,33 @@ class RdwStage(QWidget):
                 if row["value"] is not None
                 else (str(row["text"]))
             )
-            column = 2 * (index // per_column)
             label = QTableWidgetItem(str(row["label"]))
             label.setToolTip(str(row["label"]))
             shown = QTableWidgetItem(text)
             shown.setToolTip(text)
-            self.readout.setItem(index % per_column, column, label)
-            self.readout.setItem(index % per_column, column + 1, shown)
-        # Every row in view: the readout takes the height its rows need.
-        frame = 2 * self.readout.frameWidth()
-        self.readout.setMinimumHeight(
-            self.readout.horizontalHeader().height()
-            + per_column * self.readout.verticalHeader().defaultSectionSize()
-            + frame
-        )
+            self.readout.setItem(index, 0, label)
+            self.readout.setItem(index, 1, shown)
         recipe = decoded["recipe_text"]
         self.text = None if recipe is None else str(recipe)
         self.recipe_changed.emit()
         self._point_notes = tuple(decoded["notes"])  # pyright: ignore[reportArgumentType]
         self._show_notes()
         self.recipe_note.setText(_point_note(decoded, self.text is not None))
+        self._tip(rows)
+
+    def _tip(self, rows: Sequence[Mapping[str, object]]) -> None:
+        """Show the key numbers of the clicked point beside the cursor."""
+        shown = {str(row["key"]): row for row in rows}
+        lines = [
+            f"{shown[key]['label']}: {shown[key]['text']} "
+            f"{pretty(str(shown[key]['unit']))}".strip()
+            for key in _TIP_KEYS
+            if key in shown
+        ]
+        if lines:
+            QToolTip.showText(
+                self._click_at, "\n".join(lines), self.plots.view, msecShowTime=_TIP_MS
+            )
 
     def _show_notes(self) -> None:
         """Show the gas-data notes of the space and the point, each once."""
@@ -466,11 +496,10 @@ class RdwStage(QWidget):
             The value shown beside it, ``None`` if the readout has no such row.
         """
         for row in range(self.readout.rowCount()):
-            for column in range(0, self.readout.columnCount(), 2):
-                label = self.readout.item(row, column)
-                if label is not None and label.text() == key:
-                    value = self.readout.item(row, column + 1)
-                    return None if value is None else value.text()
+            label = self.readout.item(row, 0)
+            if label is not None and label.text() == key:
+                value = self.readout.item(row, 1)
+                return None if value is None else value.text()
         return None
 
     def simulate_text(self) -> str | None:

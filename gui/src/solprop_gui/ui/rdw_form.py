@@ -14,12 +14,13 @@ text, and is announced; the stage decides what to ask the kernel.
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
     QLineEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -57,6 +58,15 @@ _SHOWN: Final = {
 """The unit a constraint field of each kind is shown in first (lengths: by name)."""
 
 _ENDS: Final = (("in", "Input end"), ("out", "Output end"))
+
+_PRIMARY: Final = {
+    "fixed": ("distance",),
+    "damage": ("lidt",),
+    "window": ("thickness", "preset", "lidt"),
+}
+"""The constraint fields always shown, by constraint type: the ones people set. The
+others (and any field added later) sit under the end's *More* arrow. A page layout
+choice only: which fields exist, and their units and defaults, are the kernel's."""
 
 
 def _empty_means(field: Mapping[str, object]) -> str:
@@ -100,6 +110,9 @@ class RdwForm(QWidget):
         *Hold axes while editing* (made with the rows).
     out_choice : PySide6.QtWidgets.QComboBox
         The output end's constraint type (made with the rows).
+    end_more : dict
+        Each end's *More* arrow, which shows the constraint fields that are not
+        always shown; ``None`` where the type has no such field.
     """
 
     edited = Signal()
@@ -114,6 +127,7 @@ class RdwForm(QWidget):
         self._gases: list[str] = []
         self.fields: dict[str, QuantityField] = {}
         self.end_fields: dict[str, dict[str, QWidget]] = {"in": {}, "out": {}}
+        self.end_more: dict[str, QToolButton | None] = {"in": None, "out": None}
         self._column = QVBoxLayout(self)
         self._column.setContentsMargins(20, 16, 16, 16)
         self._column.setSpacing(6)
@@ -131,6 +145,7 @@ class RdwForm(QWidget):
         while self._column.count():
             item = self._column.takeAt(0)
             if item is not None and item.widget() is not None:
+                item.widget().hide()  # pyright: ignore[reportOptionalMemberAccess]
                 item.widget().deleteLater()  # pyright: ignore[reportOptionalMemberAccess]
         self._build_form(options)
 
@@ -170,9 +185,9 @@ class RdwForm(QWidget):
             column.addWidget(choice)
             holder = QWidget()
             holder.setObjectName("page")
-            rows = QFormLayout(holder)
-            rows.setContentsMargins(0, 0, 0, 0)
-            rows.setSpacing(6)
+            stack = QVBoxLayout(holder)
+            stack.setContentsMargins(0, 0, 0, 0)
+            stack.setSpacing(4)
             column.addWidget(holder)
             if end == "out":
                 self.out_choice = choice
@@ -235,12 +250,22 @@ class RdwForm(QWidget):
         model = self.model
         assert model is not None  # the form exists only with a model
         holder: QWidget = getattr(self, f"_{end}_holder")
-        form = holder.layout()
-        assert isinstance(form, QFormLayout)
-        while form.rowCount():
-            form.removeRow(0)
+        stack = holder.layout()
+        assert isinstance(stack, QVBoxLayout)
+        while stack.count():
+            item = stack.takeAt(0)
+            if item is not None and item.widget() is not None:
+                item.widget().hide()  # pyright: ignore[reportOptionalMemberAccess]
+                item.widget().deleteLater()  # pyright: ignore[reportOptionalMemberAccess]
+        shown_box, shown_rows = _rows()
+        more_box, more_rows = _rows()
+        stack.addWidget(shown_box)
+        always = _PRIMARY.get(model.constraint_type(end), ())
         widgets: dict[str, QWidget] = {}
         presets = [str(p["name"]) for p in model.options["window_presets"]]  # pyright: ignore[reportGeneralTypeIssues]
+        unset_required = False
+        preset = model.constraint_value(end, "preset")
+        labelled: dict[str, tuple[str, QWidget]] = {}
         for field in model.constraint_fields(end):
             name = str(field["name"])
             text = model.constraint_value(end, name)
@@ -253,8 +278,30 @@ class RdwForm(QWidget):
                     else ""
                 )
             )
-            form.addRow(str(field["label"]), widget)
+            if name in always:
+                labelled[name] = (str(field["label"]), widget)
+            else:
+                more_rows.addRow(str(field["label"]), widget)
             widgets[name] = widget
+            unset_required |= (
+                name not in always
+                and bool(field["required"])
+                and not text
+                and field["default"] is None
+                # What a chosen preset supplies is not missing.
+                and not (field["alternative"] is not None and preset)
+            )
+        for name in always:  # in the order of _PRIMARY, whatever the kernel's is
+            if name in labelled:
+                shown_rows.addRow(*labelled[name])
+        more = None
+        if more_rows.rowCount():
+            # A hidden required field with no value would refuse the design out of
+            # sight, so it opens the arrow.
+            more = _more_button(more_box, opened=unset_required)
+            stack.addWidget(more)
+            stack.addWidget(more_box)
+        self.end_more[end] = more
         self.end_fields[end] = widgets
         self._show_preset(end)
 
@@ -379,6 +426,34 @@ class RdwForm(QWidget):
         if self.model is not None:
             self.model.set_flag(name, on)
             self.edited.emit()
+
+
+def _rows() -> tuple[QWidget, QFormLayout]:
+    """Return a plain widget and the form layout of its rows."""
+    box = QWidget()
+    box.setObjectName("page")
+    rows = QFormLayout(box)
+    rows.setContentsMargins(0, 0, 0, 0)
+    rows.setSpacing(6)
+    return box, rows
+
+
+def _more_button(rows: QWidget, *, opened: bool) -> QToolButton:
+    """Return the arrow that shows or hides `rows`, with a label."""
+    button = QToolButton()
+    button.setText("More")
+    button.setCheckable(True)
+    button.setAutoRaise(True)
+    button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+
+    def show(on: bool) -> None:
+        button.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        rows.setVisible(on)
+
+    button.toggled.connect(show)
+    button.setChecked(opened)
+    show(opened)
+    return button
 
 
 def _narrow(box: QComboBox) -> None:

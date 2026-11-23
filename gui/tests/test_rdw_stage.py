@@ -476,6 +476,112 @@ def test_a_constraint_type_swaps_its_rows(
     assert stage.end_fields["out"] == {}
 
 
+def _shown(stage: RdwStage, end: str) -> set[str]:
+    """The constraint rows of an end a person sees without opening *More*."""
+    return {
+        name
+        for name, widget in stage.end_fields[end].items()
+        if widget.isVisibleTo(stage.form)
+    }
+
+
+def test_only_the_main_constraint_rows_show_the_rest_sit_under_more(
+    stage: RdwStage,
+) -> None:
+    assert _shown(stage, "in") == {"thickness", "preset", "lidt"}
+    assert set(stage.end_fields["in"]) > {
+        "thickness",
+        "preset",
+        "lidt",
+        "aperture_radius",
+    }
+    more = stage.form.end_more["in"]
+    assert more is not None
+    more.click()
+    assert _shown(stage, "in") == set(stage.end_fields["in"])
+    more.click()
+    assert _shown(stage, "in") == {"thickness", "preset", "lidt"}
+    # The row order is the page's: thickness, material (the preset), LIDT.
+    box = stage.end_fields["in"]["thickness"].parentWidget().layout()
+    labels = [box.itemAt(i, box.ItemRole.LabelRole).widget().text() for i in range(3)]
+    assert [x.lower() for x in labels][1].startswith("preset")
+    # A mirror shows its LIDT only; a fixed distance has nothing to hide.
+    choice: QComboBox = stage._out_choice  # pyright: ignore[reportAttributeAccessIssue]
+    choice.setCurrentIndex(choice.findData("damage"))
+    assert _shown(stage, "out") == {"lidt"}
+    assert stage.form.end_more["out"] is not None
+    choice.setCurrentIndex(choice.findData("fixed"))
+    assert _shown(stage, "out") == {"distance"}
+    assert stage.form.end_more["out"] is None
+
+
+def test_a_required_row_with_no_value_opens_more(stage: RdwStage) -> None:
+    model = stage.model
+    assert model is not None
+    choice: QComboBox = stage._out_choice  # pyright: ignore[reportAttributeAccessIssue]
+    choice.setCurrentIndex(choice.findData("damage"))
+    assert "wavelength_ref" not in _shown(stage, "out")  # it has a starting value
+    model.set_constraint_value("out", "wavelength_ref", "")
+    stage.form._fill_end("out")
+    assert "wavelength_ref" in _shown(stage, "out")  # a refusal is never out of sight
+
+
+def test_the_panels_are_a_two_by_two_grid_of_equal_size(
+    qtbot: QtBot, stage: RdwStage
+) -> None:
+    stage.resize(1280, 720)
+    stage.show()
+    qtbot.wait(50)
+    layout = stage.plots.view.ci
+    for index, plot in enumerate(stage.plots.plots):
+        assert layout.getItem(index // 2, index % 2) is plot
+    sizes = {
+        (round(p.getViewBox().width()), round(p.getViewBox().height()))
+        for p in stage.plots.plots
+    }
+    assert len(sizes) == 1, sizes
+
+
+def test_a_point_reply_fills_one_readout_and_shows_the_key_numbers_in_a_tooltip(
+    stage: RdwStage,
+    bridge: StubBridge,
+    options: Mapping[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown: list[str] = []
+    monkeypatch.setattr(
+        rdw_stage.QToolTip,
+        "showText",
+        lambda _pos, text, *_a, **_k: shown.append(text),
+    )
+    stage.pick(125e-6, 200e-6)
+    reply = rdw_space_point(RdwInputs(options).point_payload(125e-6, 200e-6))
+    bridge.answer(bridge.of("rdw_space_point")[-1][0], reply)
+    assert stage.readout.columnCount() == 2
+    first = [stage.readout.item(r, 0).text() for r in range(5)]
+    assert first == [
+        "Fission length",
+        "Soliton order",
+        "Pressure",
+        "Peak intensity",
+        "Allowed",
+    ]
+    assert len(shown) == 1
+    lines = shown[0].split("\n")
+    assert [line.split(":")[0] for line in lines] == [
+        "Fission length",
+        "Soliton order",
+        "Pressure",
+    ]
+    assert f"{reply['l_fiss']:.4g}" in lines[0]
+    # A reply to an edited form is dropped, so it shows no tooltip either.
+    shown.clear()
+    stage.pick(125e-6, 200e-6)
+    stage._edited()
+    bridge.answer(bridge.of("rdw_space_point")[-1][0], reply)
+    assert shown == []
+
+
 def test_holding_the_axes_sends_those_of_the_last_full_plot(
     qtbot: QtBot, stage: RdwStage, bridge: StubBridge, pinned: dict[str, Any]
 ) -> None:
