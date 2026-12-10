@@ -22,6 +22,7 @@ from solprop.tools.rdw_space import (
     WindowConstraint,
     novoa_pr425,
     ratios,
+    solprop_half_shock,
     solve_rho,
     window_presets,
 )
@@ -375,6 +376,21 @@ def test_soliton_term_enters_only_the_density_solve(monkeypatch):
         np.testing.assert_array_equal(
             getattr(novoa.ratios, name), getattr(expected, name)
         )
+
+
+def test_shock_term_density_lies_between_solprop_and_novoa():
+    # For a target bluer than the pump the shock term is solprop's times
+    # omega_target / omega_pump > 1 and half of novoa's, so its density is between.
+    inputs = _inputs()
+    default = RdwSpace().compute(inputs, 24)
+    axes = (default.a, default.energy)
+    shock = RdwSpace(term=solprop_half_shock).compute(inputs, 24, axes=axes)
+    novoa = RdwSpace(term=novoa_pr425).compute(inputs, 24, axes=axes)
+    ok = default.solved.ok & shock.solved.ok & novoa.solved.ok
+    assert ok.any()
+    assert np.all(shock.solved.rho[ok] >= default.solved.rho[ok])
+    assert np.all(shock.solved.rho[ok] <= novoa.solved.rho[ok])
+    assert np.any(shock.solved.rho[ok] > default.solved.rho[ok])
 
 
 def test_auto_axes_widen_where_the_soliton_term_moves_the_region():

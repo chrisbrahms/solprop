@@ -13,6 +13,7 @@ from solprop.tools.rdw_space.soliton_term import (
     largest_constituent_power,
     novoa_pr425,
     solprop_half,
+    solprop_half_shock,
 )
 from solprop.tools.soliton import soliton_content
 
@@ -67,6 +68,21 @@ def test_novoa_scales_with_frequency_ratio():
     power = np.array([1e6])
     got = novoa_pr425(gamma=gamma, p_largest=power, omega_target=5.0, omega_pump=2.0)
     np.testing.assert_allclose(got, gamma * power * 2.5)
+
+
+def test_shock_term_is_half_times_frequency_ratio():
+    gamma = np.array([1e-4, 2e-4])
+    power = np.array([1e6, 3e6])
+    args = {"gamma": gamma, "p_largest": power, "omega_target": 5.0, "omega_pump": 2.0}
+    np.testing.assert_allclose(solprop_half_shock(**args), 2.5 * solprop_half(**args))
+    np.testing.assert_allclose(solprop_half_shock(**args), 0.5 * novoa_pr425(**args))
+
+
+def test_shock_term_is_solprop_half_at_the_pump():
+    gamma = np.array([1e-4])
+    power = np.array([1e6])
+    args = {"gamma": gamma, "p_largest": power, "omega_target": 2.0, "omega_pump": 2.0}
+    np.testing.assert_array_equal(solprop_half_shock(**args), solprop_half(**args))
 
 
 def test_default_is_solprop_half():

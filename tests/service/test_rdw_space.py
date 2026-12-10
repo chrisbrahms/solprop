@@ -362,6 +362,14 @@ def test_the_novoa_term_has_no_check_and_says_why() -> None:
 
 
 @pytest.mark.medium
+def test_the_shock_term_has_no_check_and_says_why() -> None:
+    point = _point("solprop_shock")
+    assert point["rdw_check"] is None
+    assert "self-steepening" in point["rdw_check_note"]
+    assert point["recipe_text"] is not None
+
+
+@pytest.mark.medium
 def test_a_masked_point_has_flags_and_no_recipe() -> None:
     # A very small core: no phase-matching density (or none that is real).
     reply = rdw_space_point(
@@ -730,7 +738,7 @@ def test_the_defaults_are_the_space_input_defaults() -> None:
 
 def test_the_soliton_terms_are_accepted_and_one_is_the_default() -> None:
     terms = options()["soliton_terms"]
-    assert [t["name"] for t in terms] == ["solprop", "novoa", "none"]
+    assert [t["name"] for t in terms] == ["solprop", "solprop_shock", "novoa", "none"]
     assert [t["name"] for t in terms if t["default"]] == ["solprop"]
     novoa = next(t["label"] for t in terms if t["name"] == "novoa")
     assert novoa == "Luna PR #425 (after Novoa et al., PRL 115, 033901 (2015))"

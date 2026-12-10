@@ -6,9 +6,10 @@ r"""The soliton's nonlinear wavenumber in the RDW phase matching, kept replaceab
 
 The maintainer does not assume the equation for this term is final, so it lives in one
 small function behind the :class:`SolitonTerm` protocol. Two conventions exist and both
-are provided; :data:`DEFAULT_SOLITON_TERM` is solprop's. A term takes the nonlinear
-coefficient ``gamma`` and the peak power ``p_largest`` of the largest soliton
-constituent, and returns the wavenumber (1/m) that the phase mismatch subtracts.
+are provided, with solprop's also offered with the self-steepening (shock) factor
+``omega_target / omega_pump``; :data:`DEFAULT_SOLITON_TERM` is solprop's. A term takes
+the nonlinear coefficient ``gamma`` and the peak power ``p_largest`` of the largest
+soliton constituent, and returns the wavenumber (1/m) that the phase mismatch subtracts.
 """
 
 from typing import Protocol, runtime_checkable
@@ -22,6 +23,7 @@ __all__ = [
     "largest_constituent_power",
     "novoa_pr425",
     "solprop_half",
+    "solprop_half_shock",
 ]
 
 
@@ -173,6 +175,50 @@ def novoa_pr425(
     [12.0]
     """
     return gamma * p_largest * (omega_target / omega_pump)
+
+
+def solprop_half_shock(
+    *,
+    gamma: Float[np.ndarray, "..."],
+    p_largest: Float[np.ndarray, "..."],
+    omega_target: float,
+    omega_pump: float,
+) -> Float[np.ndarray, "..."]:
+    r"""Return ``gamma * p_largest / 2 * omega_target / omega_pump`` in 1/m.
+
+    This is :func:`solprop_half` with the self-steepening (shock) correction. With the
+    shock operator ``1 + (i / omega_0) d/dt`` on the Kerr term, the pump's nonlinear
+    phase at frequency ``omega`` is ``gamma P [1 + (omega - omega_0) / omega_0]``,
+    i.e. ``gamma P omega / omega_0``: Roger et al., Phys. Rev. A 88, 051801 (2013),
+    doi:10.1103/physreva.88.051801, Eqs. (2) and (4). Here that factor multiplies
+    solprop's half of the largest constituent's phase. The factor 1/2 and the
+    largest-constituent power are kept from :func:`solprop_half`; it is
+    :func:`novoa_pr425` halved.
+
+    Parameters
+    ----------
+    gamma : numpy.ndarray
+        Nonlinear coefficient in rad/(W m).
+    p_largest : numpy.ndarray
+        Peak power of the largest soliton constituent in W.
+    omega_target : float
+        Dispersive-wave angular frequency in rad/s.
+    omega_pump : float
+        Pump angular frequency in rad/s.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``0.5 * gamma * p_largest * omega_target / omega_pump`` in 1/m.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> solprop_half_shock(gamma=np.array([2.0]), p_largest=np.array([3.0]),
+    ...                    omega_target=2.0, omega_pump=1.0).tolist()
+    [6.0]
+    """
+    return 0.5 * gamma * p_largest * (omega_target / omega_pump)
 
 
 DEFAULT_SOLITON_TERM: SolitonTerm = solprop_half

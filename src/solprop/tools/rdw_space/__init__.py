@@ -30,6 +30,7 @@ from solprop.tools.rdw_space.soliton_term import (
     largest_constituent_power,
     novoa_pr425,
     solprop_half,
+    solprop_half_shock,
 )
 from solprop.tools.rdw_space.solve import Solved, solve_rho
 from solprop.tools.rdw_space.space import RdwSpace, SpaceInputs, SpaceResult
@@ -58,6 +59,7 @@ __all__ = [
     "novoa_pr425",
     "ratios",
     "solprop_half",
+    "solprop_half_shock",
     "solve_rho",
     "window_materials",
     "window_presets",

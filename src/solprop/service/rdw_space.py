@@ -59,8 +59,8 @@ the option ``"preset"``: a key of :func:`~solprop.tools.rdw_space.window_presets
 (``"SiO2"``, ...), which supplies ``material`` (its n2) and ``elastic_limit`` unless
 the constraint gives them. Besides ``inputs``: ``points`` (int, 2 to 1024),
 ``axes`` (optional, ``{"a": [m, ...], "energy": [J, ...]}``, each 2 to 4096 entries,
-pins the view), ``soliton_term`` (optional, ``"solprop"`` default, ``"novoa"`` or
-``"none"``).
+pins the view), ``soliton_term`` (optional, ``"solprop"`` default,
+``"solprop_shock"``, ``"novoa"`` or ``"none"``).
 
 **Payload of** ``rdw_space_options``: none (an empty mapping). The reply describes what
 the two requests above accept, from the dataclasses themselves, for a front end that
@@ -104,6 +104,7 @@ from solprop.tools.rdw_space import (
     WindowConstraint,
     novoa_pr425,
     solprop_half,
+    solprop_half_shock,
     window_presets,
 )
 
@@ -162,6 +163,7 @@ def _no_term(
 
 _TERMS: Final[dict[str, SolitonTerm]] = {
     "solprop": solprop_half,
+    "solprop_shock": solprop_half_shock,
     "novoa": novoa_pr425,
     "none": _no_term,
 }
@@ -373,6 +375,15 @@ def rdw_space(payload: Payload) -> dict[str, object]:
     }
 
 
+_NO_CHECK: Final = {
+    "novoa": "solprop has no equivalent nonlinear_phase for the novoa term",
+    "solprop_shock": (
+        "solprop has no equivalent nonlinear_phase for the self-steepening term"
+    ),
+}
+"""Why a term has no ``lambda_rdw`` check, for the terms ``nonlinear_phase`` lacks."""
+
+
 def _check(
     inputs: SpaceInputs, term: str, point: Mapping[str, Any]
 ) -> tuple[float | None, str | None]:
@@ -382,8 +393,8 @@ def _check(
     nonlinear coefficient the point's solve used (``p0``, ``gamma``) and its FWHM.
     ``None`` if the point is masked or ``lambda_rdw`` finds no root.
     """
-    if term == "novoa":
-        return None, "solprop has no equivalent nonlinear_phase for the novoa term"
+    if term in _NO_CHECK:
+        return None, _NO_CHECK[term]
     if point["flags"] or point["pressure"] is None or point["gamma"] is None:
         return None, None
     mode = MarcatiliMode(
@@ -529,17 +540,17 @@ def rdw_space_point(payload: Payload) -> dict[str, object]:
     -------
     dict
         The fields of :meth:`~solprop.tools.rdw_space.RdwSpace.point`, plus
-        ``rdw_check``: the phase-matched wavelength in m that ``lambda_rdw`` gives for
-        a real reduced Marcatili mode at the point (``nonlinear_phase="linear"`` for
-        the ``"none"`` term, ``"largest"`` for ``"solprop"``), ``None`` for a masked
-        point, one with no root, or the ``"novoa"`` term; ``rdw_check_note``, why a
-        check is absent for ``"novoa"`` (else ``None``); ``recipe_text``, the
-        capillary recipe of the point (``None`` for a masked point), which carries
-        the map's sech pulse, the design's mode, and wavelength and time windows that
-        hold the target and the pulse (:func:`_recipe`); ``recipe_note``, what the
-        recipe does beyond the Design page's (the mode it propagates), else
-        ``None``; and ``notes``, the gas-data warnings raised for the point (as
-        ``rdw_space``'s).
+        ``rdw_check``: the phase-matched wavelength in m that ``lambda_rdw`` gives for a
+        real reduced Marcatili mode at the point (``nonlinear_phase="linear"`` for the
+        ``"none"`` term, ``"largest"`` for ``"solprop"``), ``None`` for a masked point,
+        one with no root, or the ``"novoa"`` and ``"solprop_shock"`` terms;
+        ``rdw_check_note``, why a check is absent for those two (else ``None``);
+        ``recipe_text``, the capillary recipe of the point (``None`` for a masked
+        point), which carries the map's sech pulse, the design's mode, and wavelength
+        and time windows that hold the target and the pulse (:func:`_recipe`);
+        ``recipe_note``, what the recipe does beyond the Design page's (the mode it
+        propagates), else ``None``; and ``notes``, the gas-data warnings raised for the
+        point (as ``rdw_space``'s).
 
     Raises
     ------
@@ -755,6 +766,7 @@ _CONSTRAINT_LABELS: Final = {
 }
 _TERM_LABELS: Final = {
     "solprop": "solprop (half of the soliton phase)",
+    "solprop_shock": "solprop with self-steepening (times ω/ω₀)",
     "novoa": "Luna PR #425 (after Novoa et al., PRL 115, 033901 (2015))",
     "none": "None (linear limit, HiSol)",
 }
