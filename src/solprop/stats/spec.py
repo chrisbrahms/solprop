@@ -37,6 +37,7 @@ from solprop.stats.catalogue import CATALOGUE
 __all__ = [
     "MAX_APERTURES",
     "MAX_REGIONS",
+    "ApertureField",
     "ApertureSet",
     "ApertureWeighting",
     "StatsSpec",
@@ -48,11 +49,21 @@ __all__ = [
 ApertureWeighting = Literal["amplitude", "quadrature"]
 """How an aperture's profile weights the collected spectrum (SEP 23 section 4.5)."""
 
+ApertureField = Literal["total", "nonlinear"]
+"""The field an aperture set's statistics reduce (SEP 53 section 4.1).
+
+``total`` is the state ``E(z)``; ``nonlinear`` is ``N(z) = E(z) - U(z) E(z0)``, the
+state less the launch field carried to the plane by the exact linear flow.
+"""
+
 MAX_APERTURES = 16
 """The most apertures one :class:`ApertureSet` carries."""
 
 MAX_REGIONS = 16
 """The most rows :attr:`StatsSpec.spectral_regions` carries."""
+
+_EDGELESS = ("hard", "exact")
+"""The profiles with no edge width."""
 
 
 def _aperture_array(
@@ -90,10 +101,12 @@ def _known(check: Callable[[object], None], value: object) -> None:
         raise ProcessingError(str(error)) from error
 
 
-def check_aperture_choices(profile: object, weighting: object) -> None:
-    """Refuse, by name, an aperture profile or weighting that does not exist.
+def check_aperture_choices(
+    profile: object, weighting: object, field: object = "total"
+) -> None:
+    """Refuse, by name, an aperture profile, weighting or field that does not exist.
 
-    The check :class:`ApertureSet` makes of its two choices. It takes any object,
+    The check :class:`ApertureSet` makes of its three choices. It takes any object,
     because a caller outside the test session's runtime type checker can pass
     anything.
 
@@ -103,11 +116,13 @@ def check_aperture_choices(profile: object, weighting: object) -> None:
         The edge profile asked for.
     weighting : object
         The weighting asked for.
+    field : object, optional
+        The field the apertures reduce, ``total`` by default (SEP 53).
 
     Raises
     ------
     ProcessingError
-        If either is not one of its choices.
+        If any is not one of its choices.
 
     Examples
     --------
@@ -121,6 +136,9 @@ def check_aperture_choices(profile: object, weighting: object) -> None:
             f"unknown aperture weighting {weighting!r}; choose 'amplitude' or "
             "'quadrature'"
         )
+        raise ProcessingError(msg)
+    if field not in ("total", "nonlinear"):
+        msg = f"unknown aperture field {field!r}; choose 'total' or 'nonlinear'"
         raise ProcessingError(msg)
 
 
@@ -159,9 +177,15 @@ class ApertureSet:
         ``(n_apertures,)``; ``None`` when every row is ``hard``, and only then. An
         ellipse's edge width is in its circular frame: ``w a/sqrt(a b)`` along x and
         ``w b/sqrt(a b)`` along y, in m.
-    profile : {'hard', 'tanh', 'rcos', 'supergauss'}
+    profile : {'hard', 'tanh', 'rcos', 'supergauss', 'exact'}
         The edge profile the set shares (:func:`solprop.spatial.aperture_profile`).
-        The default is ``hard``.
+        The default is ``hard``. ``exact`` is a hard hole integrated exactly over the
+        grid's interpolant of each integrand
+        (:func:`solprop.spatial.exact_disc_weights`): a circle under amplitude weighting
+        with no edge, on a Cartesian grid of even sample counts, inside the transverse
+        Nyquist limits on the active bins. It is the physical integral only where the
+        grid resolves the integrand, which a field reaching the box edge does not, and
+        so only with ``field="nonlinear"``.
     weighting : {'amplitude', 'quadrature'}
         ``amplitude`` (the default) models a mask of amplitude transmission ``W``
         and weights the collected spectrum by ``W**2``; ``quadrature`` uses a smooth
@@ -175,8 +199,8 @@ class ApertureSet:
         ``ellipse``, ``rectangle``, or a half-plane named for the side it keeps,
         ``half_plane_x_ge`` (``x >= X``), ``half_plane_x_lt`` (``x < X``),
         ``half_plane_y_ge`` and ``half_plane_y_lt``. ``None`` (the default) is a
-        circle on every row, and all circles are stored as ``None``. A set of unset
-        shapes, profiles and extents records and hashes as it did before they existed.
+        circle on every row, and all circles are stored as ``None``, so naming the
+        default records nothing new.
     profiles : tuple of str or None
         Each row's edge profile, for a set that mixes them; ``profile`` is then left
         at its default, and rows that all agree are stored as that ``profile``.
@@ -184,6 +208,15 @@ class ApertureSet:
         Full widths ``(D_x, D_y)`` in m, shape ``(n_apertures, 2)``: finite and
         positive on the row of an ellipse or a rectangle, zero on any other; ``None``
         when no row needs them, and only then.
+    field : {'total', 'nonlinear'}
+        The field ``aperture_spectrum`` and ``aperture_on_axis_spectrum`` reduce:
+        ``total`` (the default), the state ``E(z)``, or ``nonlinear``,
+        ``N(z) = E(z) - U(z) E(z0)``, the state less the launch field carried to the
+        plane by the run's linear flow (SEP 53). The real-space collar, the temporal
+        absorber and the band mask act outside that flow, so their effect on the
+        launch field is part of ``N``. Every other statistic reduces ``E``. A run
+        holds the launch field for ``nonlinear``, refuses it on a resume, and a saved
+        plane cannot form it.
 
     Raises
     ------
@@ -200,8 +233,10 @@ class ApertureSet:
         ``supergauss``); quadrature weighting or a half-plane is asked of
         ``supergauss``; ``profile`` is given beside `profiles`; an aperture reaches the
         paraxial disc's edge, ``|X| + D/2 (+ w for rcos) >= z`` (a half-plane's edge
-        must lie inside it); or the labels are not unique non-empty strings, one per
-        aperture.
+        must lie inside it); the labels are not unique non-empty strings, one per
+        aperture; `field` is unknown; or an ``exact`` row is not a circle, has an edge,
+        is under quadrature weighting or belongs to a set whose `field` is not
+        ``nonlinear``.
 
     Warns
     -----
@@ -238,6 +273,18 @@ class ApertureSet:
     ... )
     >>> mixed.row_shapes
     ('half_plane_x_ge', 'circle')
+
+    Two holes integrated exactly over the nonlinear part of the field:
+
+    >>> signal = ApertureSet(
+    ...     centres=[[-1e-3, -1e-3], [-1e-3, -1e-3]],
+    ...     diameters=[1e-3, 2e-3],
+    ...     distances=[0.1, 0.1],
+    ...     profile="exact",
+    ...     field="nonlinear",
+    ... )
+    >>> signal.row_profiles, signal.field
+    (('exact', 'exact'), 'nonlinear')
     """
 
     centres: Sequence[Sequence[float]] | np.ndarray
@@ -250,6 +297,7 @@ class ApertureSet:
     shapes: tuple[ApertureShape, ...] | None = None
     profiles: tuple[ApertureProfile, ...] | None = None
     extents: Sequence[Sequence[float]] | np.ndarray | None = None
+    field: ApertureField = "total"
 
     def __post_init__(self) -> None:
         """Own the tables and check them against the list of SEP 23 section 5.
@@ -271,13 +319,14 @@ class ApertureSet:
         object.__setattr__(
             self, "distances", _aperture_array(self.distances, (count,), "distances")
         )
-        check_aperture_choices(self.profile, self.weighting)
+        check_aperture_choices(self.profile, self.weighting, self.field)
         self._adopt_rows(count)
         self._check_outlines(count)
         if np.any(np.asarray(self.distances) <= 0):
             msg = "every aperture diameter and distance must be positive"
             raise ProcessingError(msg)
         self._check_edges(count)
+        self._check_exact()
         self._check_paraxial()
         labels = (
             tuple(str(index) for index in range(count))
@@ -389,12 +438,12 @@ class ApertureSet:
     def _check_edges(self, count: int) -> None:
         """Own the edge table and check it against the profiles and the weighting."""
         kinds = self.row_profiles
-        smooth = [kind for kind in kinds if kind != "hard"]
+        smooth = [kind for kind in kinds if kind not in _EDGELESS]
         if not smooth:
             if self.edges is not None:
                 msg = (
-                    "a hard aperture has no edge, and an edge given beside it would "
-                    "be silently unused; pass edges=None"
+                    f"a {kinds[0]} aperture has no edge, and an edge given beside it "
+                    "would be silently unused; pass edges=None"
                 )
                 raise ProcessingError(msg)
             return
@@ -404,10 +453,10 @@ class ApertureSet:
         edges = _aperture_array(self.edges, (count,), "edges")
         object.__setattr__(self, "edges", edges)
         rows = np.array(kinds)
-        if np.any(edges[rows == "hard"] != 0):
+        if np.any(edges[np.isin(rows, _EDGELESS)] != 0):
             msg = (
-                "a hard aperture has no edge, and an edge given beside it would be "
-                "silently unused; give zero on its row"
+                "a hard or exact aperture has no edge, and an edge given beside it "
+                "would be silently unused; give zero on its row"
             )
             raise ProcessingError(msg)
         for kind in dict.fromkeys(smooth):
@@ -484,6 +533,29 @@ class ApertureSet:
                     ApertureEdgeWarning,
                     stacklevel=5,
                 )
+
+    def _check_exact(self) -> None:
+        """Check the rules of the exact rows (SEP 53 section 5)."""
+        exact = [row for row, kind in enumerate(self.row_profiles) if kind == "exact"]
+        if not exact:
+            return
+        shapes = self.row_shapes
+        if any(shapes[row] != "circle" for row in exact):
+            msg = "an exact aperture is a circle; use another profile for other shapes"
+            raise ProcessingError(msg)
+        if self.weighting != "amplitude":
+            msg = (
+                "an exact aperture already integrates the hard hole; it takes "
+                "amplitude weighting"
+            )
+            raise ProcessingError(msg)
+        if self.field != "nonlinear":
+            msg = (
+                "an exact aperture integrates the grid's spectrum exactly only for a "
+                "field of compact transverse support, which the input arms of the "
+                "total field are not; pass field='nonlinear'"
+            )
+            raise ProcessingError(msg)
 
     def _check_paraxial(self) -> None:
         """Check that every aperture lies inside the paraxial disc ``|x| < z``.
@@ -575,8 +647,9 @@ class ApertureSet:
         Returns
         -------
         bool
-            True when every table, each row's shape and profile, the weighting and
-            the labels agree exactly: a structural comparison of two requests.
+            True when every table, each row's shape and profile, the weighting, the
+            labels and the field agree exactly: a structural comparison of two
+            requests.
         """
         if other is None:
             return False
@@ -596,8 +669,20 @@ class ApertureSet:
                     (self.extents, other.extents),
                 )
             )
-            and (self.row_shapes, self.row_profiles, self.weighting, self.labels)
-            == (other.row_shapes, other.row_profiles, other.weighting, other.labels)
+            and (
+                self.row_shapes,
+                self.row_profiles,
+                self.weighting,
+                self.labels,
+                self.field,
+            )
+            == (
+                other.row_shapes,
+                other.row_profiles,
+                other.weighting,
+                other.labels,
+                other.field,
+            )
         )
 
 
@@ -609,6 +694,11 @@ def _no_windows() -> Float[np.ndarray, "n_windows 2"]:
 def _no_regions() -> Float[np.ndarray, "n_regions 4"]:
     """Return the empty region table a spec defaults to."""
     return np.empty((0, 4))
+
+
+def _no_edges() -> Float[np.ndarray, "n_edges 2"]:
+    """Return the empty edge-band table a spec defaults to."""
+    return np.empty((0, 2))
 
 
 _APERTURE_NAMES = frozenset(
@@ -644,6 +734,9 @@ class StatsSpec:
         cost.
     period : int
         How many accepted steps apart the periodic subset is evaluated, at least 1.
+        With a transverse index profile, how many units of its lattice apart: the
+        rows are read only at a unit's boundary, where the state is the field
+        (SEP 57).
     apertures : ApertureSet or None
         Far-field apertures, required by ``aperture_spectrum`` and
         ``aperture_on_axis_spectrum`` (SEP 23). ``None`` by default, and then left
@@ -655,6 +748,20 @@ class StatsSpec:
         axes, at most :data:`~solprop.stats.spec.MAX_REGIONS` rows, infinite edges
         allowed. Required by ``region_spectrum``. Empty by default, and then left out of
         the configuration record.
+    edge_bands : numpy.ndarray
+        Each channel's edge band of a general guide (SEP 55), rad/s, shape
+        ``(n_modes, 2)``, rows ``(lo, hi)``: ``[omega_m, omega_m (1 + epsilon))`` for a
+        channel absent below a limit ``omega_m``, and ``(inf, inf)``, which holds no
+        bin, for one with the whole band. Required by ``edge_energy``. Empty by
+        default. The general route fills it, and `edge_labels`, from a guide with a
+        channel over part of the band, replacing what was given.
+    edge_labels : tuple
+        The channels' labels, one per row of `edge_bands`, which the run's edge
+        warning names.
+    edge_threshold : float
+        The fraction of a plane's ``physical_energy`` above which a channel's edge
+        energy is warned of, in ``(0, 1)``; read only with `edge_bands`. The default
+        is :data:`solprop.modes.guide.EDGE_WARNING_FRACTION`.
 
     Raises
     ------
@@ -686,6 +793,9 @@ class StatsSpec:
     spectral_regions: Float[np.ndarray, "n_regions 4"] = field(
         default_factory=_no_regions
     )
+    edge_bands: Float[np.ndarray, "n_edges 2"] = field(default_factory=_no_edges)
+    edge_labels: tuple[str, ...] = ()
+    edge_threshold: float = 1e-3
 
     def __post_init__(self) -> None:
         """Check the names, the tables and the period, and freeze the tables.
@@ -717,6 +827,17 @@ class StatsSpec:
         _check_regions(regions)
         regions.setflags(write=False)
         object.__setattr__(self, "spectral_regions", regions)
+        edges = np.array(self.edge_bands, dtype=np.float64, copy=True)
+        _check_edges(edges, self.edge_labels, self.edge_threshold)
+        edges.setflags(write=False)
+        object.__setattr__(self, "edge_bands", edges)
+        object.__setattr__(self, "edge_labels", tuple(self.edge_labels))
+        if "edge_energy" in self.names and edges.shape[0] == 0:
+            msg = (
+                "edge_energy needs each channel's edge band: edge_bands, which a "
+                "general guide with a channel over part of the band fills (SEP 55)"
+            )
+            raise ProcessingError(msg)
         missing = (
             sorted(set(self.names) & _APERTURE_NAMES) if self.apertures is None else []
         )
@@ -800,6 +921,38 @@ def _check_windows(windows: Float[np.ndarray, "n_windows 2"]) -> None:
         raise ProcessingError(msg)
 
 
+def _check_edges(
+    edges: Float[np.ndarray, "n_edges 2"], labels: Sequence[str], threshold: float
+) -> None:
+    """Check the edge bands, their labels and the warning's threshold.
+
+    - ``edges``: band edges, shape ``(n_modes, 2)``, rad/s; ``(inf, inf)`` is empty.
+    """
+    if edges.ndim != 2 or edges.shape[1] != 2:
+        msg = f"edge_bands is one (lo, hi) row per channel, got shape {edges.shape}"
+        raise ProcessingError(msg)
+    if np.isnan(edges).any():
+        msg = "edge_bands must not hold a NaN edge"
+        raise ProcessingError(msg)
+    empty = np.isposinf(edges[:, 0]) & np.isposinf(edges[:, 1])
+    bad = np.flatnonzero(~empty & ~((edges[:, 0] < edges[:, 1]) & (edges[:, 0] > 0)))
+    if bad.size:
+        msg = (
+            f"every edge band is 0 < lo < hi, or (inf, inf) for none; rows "
+            f"{bad.tolist()} are not: {edges[bad].tolist()}"
+        )
+        raise ProcessingError(msg)
+    if len(labels) != edges.shape[0]:
+        msg = (
+            f"edge_labels names each of the {edges.shape[0]} edge bands, got "
+            f"{len(labels)} labels"
+        )
+        raise ProcessingError(msg)
+    if not 0.0 < threshold < 1.0:
+        msg = f"edge_threshold is a fraction in (0, 1), got {threshold!r}"
+        raise ProcessingError(msg)
+
+
 def _check_regions(regions: Float[np.ndarray, "n_regions 4"]) -> None:
     """Check that every region of transverse wavevector is a properly ordered box.
 
@@ -871,12 +1024,27 @@ def far_field_tables(
     ------
     ProcessingError
         On a line, for an aperture whose centre is off ``y = 0``, a half-plane bounded
-        in y or an ellipse, which have no meaning uniform in y, or a region whose
-        ``kappa_y`` interval excludes zero, which would select nothing.
+        in y, an ellipse or an exact row, which have no meaning uniform in y, or a
+        region whose ``kappa_y`` interval excludes zero, which would select nothing;
+        or for an exact row on a grid of an odd sample count, whose positions are not
+        the centred lags (SEP 53 section 4.3).
     """
     apertures = spec.apertures
     regions = spec.spectral_regions
     line = k_y.size == 1
+    if apertures is not None and "exact" in apertures.row_profiles:
+        if line:
+            msg = (
+                "an exact aperture integrates a disc of the plane's spectrum, and a "
+                "line uniform in y has none; use a hard or smooth slit"
+            )
+            raise ProcessingError(msg)
+        if k_x.size % 2 or k_y.size % 2:
+            msg = (
+                "an exact aperture needs even transverse sample counts, so that the "
+                f"grid's positions are its centred lags; got {k_x.size} x {k_y.size}"
+            )
+            raise ProcessingError(msg)
     if line:
         if apertures is not None and np.any(np.asarray(apertures.centres)[:, 1] != 0):
             msg = (

@@ -24,6 +24,7 @@ need no exception for them.
 | matplotlib ≥ 3.10.7 | plotting | earlier 3.10 releases call pyparsing APIs that current pyparsing deprecates, which the test suite's warnings-as-errors refuses |
 | h5py ≥ 3.15 | HDF5 output | first release with 3.14 wheels on all three platforms |
 | optmat[gas] ≥ 0.10.0 | built-in material models: gas dispersion, Kerr, equation of state and transport; solids; gas and silica Raman responses; gas ionisation rates ([SEP 3](https://github.com/LupoLab/solprop/blob/main/docs/dev/seps/archive/sep-0003-optmat-materials.md)) | the same maintainers' curated-data package; never imported at `import solprop`, since its registries take about a second to import; 0.9 reads only the data a model needs and says which gases each rate model covers; 0.10 loads CoolProp without its superancillaries, so the first real-gas density takes 0.07 s rather than 0.46 s, and versions its equations of state (`EVALUATION_VERSION` 2) |
+| coolprop ≥ 8.1 | the gases' equations of state and transport, which optmat evaluates through CoolProp at run time | optmat's `gas` extra takes it unbounded, so solprop states the floor its values are tested at: 8.1 adopts Huber et al. (2024) for nitrogen's viscosity and Sotiriadou et al. (2025) for its thermal conductivity, replacing Lemmon and Jacobsen (2004), and corrects nitrogen's reducing density to the published constant ([#943](https://github.com/LupoLab/solprop/issues/943)) |
 | threadpoolctl ≥ 3.1 | inspect and control the backend-owned BLAS pool | pool provenance and limits are recorded per run |
 | jaxtyping ≥ 0.3.11 | array annotations, evaluated at import time in every module | pure Python; the checker (beartype) is dev-only; the floor dates from the removed `numba_cpu` backend, whose compiled kernels earlier releases' import hook wrapped; it has not been re-tested lower since |
 | tqdm ≥ 4.67 | the progress bar (`solprop.log.BarReporter`) | pure Python; imported when the first bar is drawn, never at `import solprop`; `ipywidgets` is optional for the notebook widget and is not a dependency |
@@ -31,10 +32,10 @@ need no exception for them.
 
 ## Optional atomic-response engine
 
-Pyroraptor (`pyroraptor`) provides the helium atomic responses of the
-[TDSE response](../guide/media/tdse.md): the single-active-electron model of
+Pyroraptor (`pyroraptor`) provides the atomic responses of the
+[TDSE response](../guide/media/tdse.md): for helium the single-active-electron model of
 [SEP 12](https://github.com/LupoLab/solprop/blob/main/docs/dev/seps/archive/sep-0012-tdse-nonlinear-response.md) and the haCC models of
-[SEP 20](https://github.com/LupoLab/solprop/blob/main/docs/dev/seps/archive/sep-0020-hacc-helium-tdse.md). It is not yet publicly available, so
+[SEP 20](https://github.com/LupoLab/solprop/blob/main/docs/dev/seps/archive/sep-0020-hacc-helium-tdse.md), and for argon the TDCIS model (research status). It is not yet publicly available, so
 solprop declares no dependency or extra for it, and imports it only when a TDSE response
 is prepared; ordinary imports and non-TDSE runs never initialise its runtime. A missing
 provider, an unsupported interpreter (the provider supports Python 3.14 only) or a

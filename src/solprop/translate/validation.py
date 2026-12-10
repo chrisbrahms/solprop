@@ -431,13 +431,6 @@ def _check_general(
             "frozen-frequency form"
         )
         raise TranslationError(msg)
-    if grid.kind != "field":
-        msg = (
-            "a general modal route is a field-grid route: its leaves are tabulated "
-            "on the canonical coarse grid, and an envelope grid's axis is in FFT "
-            "order about omega_0 and is not the increasing axis a leaf declares"
-        )
-        raise TranslationError(msg)
     if refusals.n_pol != 1:
         msg = (
             f"a general modal route puts every physical channel in n_modes and "
@@ -445,10 +438,14 @@ def _check_general(
         )
         raise TranslationError(msg)
     check_noise_basis(route.metric, has_noise=refusals.has_noise)
-    support = np.all(route.tables.valid, axis=1)[:, grid.crop_index]
+    # The union of the channels' supports must cover the band: a channel absent
+    # below its limit is carried from there up, and the first, which sets the frame,
+    # has the whole band (SEP 55).
+    support = np.any(route.tables.valid, axis=1)[:, grid.crop_index]
     outside = grid.active_mask[None, :] & ~support
     if np.any(outside):
-        first = float(grid.omega[np.flatnonzero(np.any(outside, axis=0))[0]])
+        # The lowest such bin, not the first: an envelope grid's axis is in FFT order.
+        first = float(np.min(grid.omega[np.any(outside, axis=0)]))
         msg = (
             f"the run's active band reaches {first:.6e} rad/s, where the guide's "
             "reference is not defined: outside its support every stored profile is "
@@ -479,7 +476,7 @@ def _check_tdse_assembly_route(
         )
     if density is not None:
         raise TranslationError(
-            "TDSE takes density from its helium fill; drop the density override"
+            "TDSE takes density from its gas fill; drop the density override"
         )
 
 

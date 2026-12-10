@@ -27,7 +27,11 @@ from solprop.backends.memory import (
     z_table_slots,
 )
 from solprop.backends.node_chunk import general_planned_chunk, plan_node_chunk
-from solprop.backends.spatial import far_field_partials, radial_absorber_matrix
+from solprop.backends.spatial import (
+    far_field_partials,
+    holds_launch,
+    radial_absorber_matrix,
+)
 from solprop.constants import EPS0
 from solprop.exceptions import BackendError
 from solprop.grid import RadialGrid
@@ -44,7 +48,7 @@ from solprop.translate.general import (
 )
 from solprop.translate.linop import power_weight_at
 from solprop.translate.problem import PropagationProblem
-from solprop.translate.routes import flux_of
+from solprop.translate.routes import GeneralRoute, flux_of
 from solprop.translate.run_request import RunRequest
 from solprop.translate.stage import StageTerms
 from solprop.transverse_monitor import TransverseEdge
@@ -158,7 +162,7 @@ def _section_tables(
             },
             "flow_residual": residual,
         }
-    if maps is not None and maps.synthesis is not None:
+    if maps is not None:
         edges = np.asarray(maps.z_edges, dtype=np.float64)
         out["transform"] = {
             "edges": edges.tolist(),
@@ -450,6 +454,7 @@ def _lower(
     _lower_general(native, problem, general_chunk)
     _lower_flow(native, plan.flow)
     _lower_dispersive(native, problem)
+    _lower_profile(native, problem)
     _lower_flux(native, problem, request.observation.stats)
     if plan.setup is not None:
         # The set-once data, each part read through its record's table (SEP 52).
@@ -457,6 +462,45 @@ def _lower(
         for name, value in plan.setup.items():
             setattr(held, name, value)
     return native
+
+
+def _lower_profile(native: _core.Problem, problem: PropagationProblem) -> None:
+    """Fill a transverse index profile (solprop SEP 57), its lowered form as solprop's
+    reference reads it (``IndexPlanes``): the power law's parameters or the separable
+    arrays, the nodes' coordinates, the wavenumber and window, each column's
+    ``k_perp^2`` and, radially, the inverse of the projection, formed once."""
+    geometry = problem.transform.geometry
+    profile = None if geometry is None else geometry.profile
+    if geometry is None or profile is None:
+        return
+    out = native.profile
+    out.enabled = True
+    out.power_law = profile.form == "power_law"
+    # The remainder's own in-stage flag, beside the absorber's: it adds a term to every
+    # stage and to the low-storage march's passes.
+    out.remainder_in_stage = True
+    out.centre_x, out.centre_y = (float(value) for value in profile.centre)
+    out.exponent = float(profile.exponent)
+    out.radius = float(profile.radius)
+    out.contrast = float(profile.contrast)
+    out.aperture = float(profile.aperture)
+    out.window_multiple = float(profile.window_multiple)
+    out.window_rolloff = float(profile.window_rolloff)
+    out.coordinates = np.ascontiguousarray(geometry.coordinates, dtype=np.float64)
+    if profile.form == "separable":
+        out.shape = np.ascontiguousarray(profile.shape, dtype=np.float64)
+        out.gradient = np.ascontiguousarray(profile.gradient, dtype=np.float64)
+    out.wavenumber = np.ascontiguousarray(profile.wavenumber, dtype=np.complex128)
+    if geometry.kind == "radial":
+        out.kperp_sq = np.ascontiguousarray(geometry.spectral_axes[0] ** 2)
+        # The quasi-discrete Hankel pair is only approximately self-inverse: real space
+        # is the inverse of the projection, so that a constant phase stays a constant.
+        out.projection_inverse = np.ascontiguousarray(
+            np.linalg.inv(np.asarray(problem.transform.projection, dtype=np.float64))
+        )
+    else:
+        k_x, k_y = geometry.spectral_axes
+        out.kperp_sq = np.ascontiguousarray(np.add.outer(k_y**2, k_x**2).reshape(-1))
 
 
 def _lower_linear(
@@ -541,10 +585,24 @@ def _lower_spatial(
         # solprop SEP 23: the stored axes and the slots of the problem's own
         # far-field request, which size the native band partials.
         k_x, k_y = geometry.spectral_axes
-        slots, _ = far_field_partials(problem, request.observation.stats)
+        stats = request.observation.stats
+        slots, _ = far_field_partials(problem, stats)
         spatial.k_x = np.ascontiguousarray(k_x, dtype=np.float64)
         spatial.k_y = np.ascontiguousarray(k_y, dtype=np.float64)
         spatial.far_field_slots = slots
+        # solprop SEP 53: the exact rows size their weights, and a nonlinear set holds
+        # the launch field, both at construction.
+        # Sized only when an aperture statistic will read them: a beam-only request
+        # beside an exact set allocates neither.
+        held = stats.apertures
+        reads = bool(
+            (set(stats.names) | set(stats.periodic))
+            & {"aperture_spectrum", "aperture_on_axis_spectrum"}
+        )
+        spatial.far_field_exact = (
+            held.row_profiles.count("exact") if held is not None and reads else 0
+        )
+        spatial.far_field_launch = holds_launch(stats)
         return coarse
     # Schema 15's `SeparableOperator.kappa_sq` is (n_channels, n_omega), column `c`
     # belonging to channel `c % n_channels`; the geometry's collar rate depends on y
@@ -689,14 +747,14 @@ def _lower_dispersive(native: _core.Problem, problem: PropagationProblem) -> Non
     rebuilt natively at every stage whose densities change, from its channels' ``g^4``
     (``mixture_filter``'s arithmetic); the first species' stand until then. On the
     general modal route each group's key is its region and every node's region is
-    packed beside them; the route's grid is a field grid.
+    packed beside them, on either grid kind.
     """
     leaf = problem.responses.dispersive_kerr
     if leaf is None:
         return
     tables = problem.transform.modal_tables
     general = tables is not None
-    kind = "field" if general else problem.grid_kind
+    kind = problem.grid_kind
     form = (
         ("real" if leaf.sector == "full" else "conserving")
         if kind == "field"
@@ -832,14 +890,16 @@ def _lower_general(
     derivations (``solprop.translate.general``), so both backends execute the same
     arrays; the chunk is the route's own at the same budget
     (:func:`solprop.backends.node_chunk.general_planned_chunk`), given as `chunk`.
-    Nothing is filled for a problem without ``transform.modal_tables``.
+    Nothing is filled for a problem without ``transform.modal_tables``. The route's
+    ``channel_mask`` (SEP 55) crosses as it is: the workspace gives each column its
+    channel's row.
     """
     tables = problem.transform.modal_tables
     if tables is None:
         return
-    assert tables.synthesis is not None
-    assert tables.projection is not None
     assert chunk is not None
+    route = problem.route
+    assert isinstance(route, GeneralRoute)
     regional = problem.responses.regional_responses
     owner, delayed_tensor, delayed_spectrum = node_delayed_maps(tables, regional)
     terms = 0 if delayed_tensor is None else int(delayed_tensor.shape[1])
@@ -852,7 +912,7 @@ def _lower_general(
     general.map_intervals, general.map_n_deg = (
         int(one) for one in tables.synthesis.shape[:2]
     )
-    general.components = int(tables.electric.shape[2])
+    general.components = tables.n_components
     general.nodes = int(tables.region_index.size)
     general.node_chunk = chunk
     general.responses = 0 if delayed_tensor is None else delayed_tensor.shape[0]
@@ -865,6 +925,7 @@ def _lower_general(
     general.frequency_factor = np.ascontiguousarray(
         tables.source_frequency_factor, dtype=np.complex128
     )
+    general.channel_mask = np.ascontiguousarray(route.channel_mask, dtype=np.bool_)
     if delayed_tensor is not None:
         general.delayed_tensor = np.ascontiguousarray(delayed_tensor)
     if delayed_spectrum is not None:

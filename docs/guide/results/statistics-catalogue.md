@@ -56,6 +56,17 @@ Use this reference to find the saved statistic, shape and units for your geometr
        the basis metric, integrated over frequency. A scalar, because a coordinate
        energy is not additive on a basis that is not orthonormal; on the identity
        metric it is :math:`\sum_m` ``energy``.
+   * - ``edge_energy``
+     - ``(n_modes,)``
+     - J
+     - yes
+     - The energy each channel holds in its edge band, the bins just above its limit,
+       ``edge_bands`` of the spec (SEP 55): zero for a channel with the whole band.
+       The general route adds it, beside ``physical_energy``, to a run on a guide with
+       a channel present over part of the band, and warns once per channel when it
+       passes ``edge_threshold`` of ``physical_energy``
+       ([graded-index fibres](../waveguides/graded-index.md)). Coordinate energy, by
+       channel, not the metric's.
    * - ``spectral_flux``
      - ``(n_omega,)``
      - J/(rad/s)
@@ -143,14 +154,17 @@ Use this reference to find the saved statistic, shape and units for your geometr
        at each column's paraxial image ``z c kappa / omega`` in the mask plane
        (``W**2`` under amplitude weighting, ``W`` at the corrected diameter under
        quadrature weighting) and by its real axial admittance. Cartesian and line
-       grids.
+       grids. An ``exact`` row weighs by the hole's exact integral over the grid's
+       spectrum, and a set with ``field="nonlinear"`` reduces the state less the
+       carried launch field (SEP 53).
    * - ``aperture_on_axis_spectrum``
      - ``(n_apertures, n_omega)``
      - J s/m²
      - no
      - The on-axis spectral fluence behind each aperture placed in a Fourier plane
        of focal length ``distances``, summed over polarisation; with every weight
-       one it is ``on_axis_spectrum``.
+       one it is ``on_axis_spectrum``. Exact rows and nonlinear sets as for
+       ``aperture_spectrum``.
    * - ``region_spectrum``
      - ``(n_regions, n_omega)``
      - J/(rad/s)

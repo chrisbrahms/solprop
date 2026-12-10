@@ -91,6 +91,10 @@ validity range is cited to its primary source; say what you verified and what yo
   re-derived, chosen deliberately, tested against an independent reference and documented;
   deliberate differences from Luna.jl go in `docs/guide/workflows/luna.md`.
 - **Refactor what the task touches;** unrelated cleanup goes in its own commit or pull request.
+- **Scope resume support to restarting the same run.** Record new configuration fields
+  even at their defaults, and allow the hash to change across versions. Reading older
+  files of the current output schema is a separate guarantee under
+  [ADR-066](docs/dev/decisions.md#adr-066--a-resume-continues-on-an-exact-configuration-hash).
 - **Open an issue for what you find and do not fix** — a bug, a wrong statement, a missing
   test, a slow path — straight away, searching first ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
   A fix says `Closes #N` in a pull request based on `main`, or comments on the issue.
@@ -287,6 +291,10 @@ The long form is [SEP 0](docs/dev/seps/sep-0000-process.md); the index is
   keep one agent's work in one pull request, stack only on another agent's open one when
   your work needs it, and push in batches. Before opening an issue or a pull request, follow
   [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- **Marking a pull request ready starts its automated review** (Codex), whose comments
+  arrive some minutes later. Wait for them, check each against the code, and fix it or
+  answer why not before the pull request is merged; on a SEP's pull request, `Final` is
+  set again by the last commit after the fixes.
 - **Coding agents:** merge, push, tag or release only when asked; never run a destructive
   or history-rewriting command (`git reset --hard`, `git checkout .`, `git restore` over
   uncommitted changes, `git clean`, `git commit --amend`, `git rebase`,

@@ -1039,12 +1039,14 @@ RUN_REQUEST_FIELDS = (
     "boundary",
     "history",
     "snapshots",
+    "lattice",
+    "profile_path",
 )
 """The fields of the run request a backend is built with, in order."""
 
 ROUTE_VARIANT_FIELDS = {
     "ModalRoute": ("transform", "tdse"),
-    "GeneralRoute": ("transform",),
+    "GeneralRoute": ("transform", "channel_mask"),
     "SpatialRoute": ("kind", "transform", "flux", "transverse"),
 }
 """The closed route union: each variant and its fields, in order.

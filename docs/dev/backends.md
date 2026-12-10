@@ -390,13 +390,19 @@ which synthesises a three-component analytic field at the guide's own quadrature
 the *frequency* domain — a general guide's profile is complex and frequency dependent, so
 a real static matrix in the time domain cannot carry it — evaluates the material's own
 response there and projects the real polarisation back with the record's reciprocal map,
-chunked over nodes by a ledger of its own. It is admitted in exactly one combination — a
-field grid, a certified identity `linear.modal_metric` or the dense metric of a declared
+chunked over nodes by a ledger of its own. On an envelope grid the state is already the
+analytic signal's spectrum about the carrier: the synthesised spectrum is placed at the
+envelope's two FFT-order runs without doubling, the analytic cubic (the only form there)
+is evaluated on the complex envelope, whose carrier cancels from it, and the complex
+polarisation is transformed forward without its real part; a delayed term's drive
+`Re(E_k E_l*)/2` is the same, multiplied by the complex envelope. It is admitted in
+exactly one combination — a field grid or an envelope grid with the analytic cubic, a
+certified identity `linear.modal_metric` or the dense metric of a declared
 unitary change of basis, the tables' own execution maps (at one interval of degree zero
 for a constant guide; any sections and degree for a moving one, below), `n_pol = 1`, the
 constant unit `power_weight` and each region's declared responses — the instantaneous
 cubic in either form, and a delayed silica tensor Raman term beside it — over the
-reference's three components. Every other combination is refused by name once, in the
+components the tables carry, three whenever a delayed term is declared. Every other combination is refused by name once, in the
 problem's own validation (`translate/admission.py`, `check_general_route`), which both
 backends run before they allocate; the per-node tensor, the form and the delayed maps are
 `translate/general.py`'s (`node_kerr_tensor`, `node_kerr_form`, `node_delayed_maps`) and
@@ -1080,7 +1086,9 @@ frequency-dependent map of three Cartesian components.
   too, so the two backends cannot read a record differently: the per-node `chi3 T`, the form from `model_id`, and the delayed response's
   owners, tensors and weighted kernel spectra.
 - **Plans.** Per node chunk, a complex inverse of the doubled one-sided spectrum (the analytic
-  signal) and a real forward of the polarisation; on the host the real form reads its field
+  signal) and a real forward of the polarisation, or on an envelope grid a complex inverse of
+  the undoubled envelope spectrum and a complex forward of the complex polarisation into an
+  `n_to`-wide source; on the host the real form reads its field
   from a complex-to-real inverse with the doubled bins halved, half the inverse transform's
   work. With a delayed response, a real pair on the doubled axis over the six stored pair
   histories. A partial last chunk has its own plans on views of the same buffers. Built once;
@@ -1093,8 +1101,11 @@ frequency-dependent map of three Cartesian components.
   sample (a matrix-vector product per bin), not a GEMM, so the loops run the bin innermost over
   contiguous rows, and the projection reduces per output bin, so the result does not depend on
   the thread count on the host (tested against the stage's rounding bound; a device's summation
-  order is §4's). The pad scale and the analytic doubling go on the channel spectra, and the
-  inverse transform's `1/n_to` on the transform.
+  order is §4's). The pad scale and the analytic doubling (none on an envelope grid) go on the
+  channel spectra, and the inverse transform's `1/n_to` on the transform. The synthesis and
+  the projection reach the fine spectrum through `general_fine_bin`: a field grid's crop is
+  one run, an envelope grid's two, and a host projection block that straddles the split takes
+  two vector loops.
 - **The stage** combines the state onto the coarse grid once, evaluates the source, and
   finishes through the same crop, prefactor, window, frame and accumulation kernel as every
   other route; a guide with no responding region skips the contraction and its transform, as
@@ -1260,7 +1271,8 @@ Everywhere the multipliers move off the nodes, to wherever the route already hol
   depends on frequency, so the input multipliers act *in synthesis*: on each node chunk's
   synthesised spectrum, one batched inverse transform giving the filtered analytic signals. The
   products are formed on the real field (the full sector, `kerr_form="real"`) or on the analytic
-  signals (the conserving one) through the three-component isotropic contraction, at the nodes of
+  signals (the conserving one, and on an envelope grid the only one, on its complex envelopes,
+  with nothing shifted) through the three-component isotropic contraction, at the nodes of
   each channel's region and zero elsewhere, and their spectra are added to the chunk's polarisation
   spectrum before the projection. The route has no collar. A guide whose only nonlinear region is a
   gas carries no regional tensor; its identically zero contraction and transform are skipped and
@@ -1300,7 +1312,8 @@ Everywhere the multipliers move off the nodes, to wherever the route already hol
   column adds its products and their spectra (`backends/node_chunk.py`, `_dispersive_chunk`). The
   general modal route's chunk counts two buffers per node and component for each filtered field and
   each product of its workspace (`backends/node_chunk.py`, `general_dispersive_buffers`,
-  `general_node_chunk`).
+  `general_node_chunk`); under the default budget it holds at least `GENERAL_MIN_NODE_CHUNK`
+  (16) nodes, so that a chunk's batched transforms have rows enough to thread.
 - **Parity** (the dispersive rows of the case catalogue, `tests/capability_routes.py` and
   `tests/backends/dispersive_rows.py`): one evaluation, one step and ten replayed steps against
   `numpy_ref`, under bounds derived in `tests/backends/dispersive_cases.py` and
@@ -1433,6 +1446,29 @@ of the host-formed constants and scale row and `(n_regions, 4)` boxes, which the
 compiles but is not qualified: its partials live in global memory, not in registers. Measured cost:
 about 2.3–2.6 % of one Runge–Kutta step at the sizes of
 [benchmarks.md](benchmarks.md#far-field-statistics-pass), paid at save planes and periodic rows only.
+
+**Exact discs and the nonlinear field** ([SEP 53](https://github.com/LupoLab/solprop/blob/main/docs/dev/seps/archive/sep-0053-exact-disc-far-field.md)).
+An `ApertureSet` with `field="nonlinear"` makes the aperture slots reduce
+`N = E - exp((z - z0) D) E0` while every other slot reads `E`. The launch field `E0` is held in
+`GeneralWorkspace::launch_` (`far_field_launch` in the ledger) and copied from the loaded state by
+the session at its start (`Resident::hold_launch`), since the timing probe reloads the state through
+`set_initial`. It is allocated at construction when the problem's own request asks for an aperture
+statistic of such a set (`spatial.far_field_launch`), and at a run's start when the run's request
+(`RunRequest.for_run`) does and the problem's did not; `numpy_ref` takes it in its session's load the
+same way. A launch flow that overflows on an active element (a gain medium) sets a device flag in
+the accumulate kernel, and the call is refused as a `BackendRefusal` before anything is published. The pass
+forms `N` per element inside its accumulate kernel from the separable operator's `D`, the same
+expression as `SpatialCoefficients::value`, and never stores it; a separate subtraction pass
+measured as much as the reduction on an A40. An `exact` row (profile code 4) reads its weight from
+a table `(column, exact row, live bin)`, live bin fastest so that threads over bins read it
+coalesced, with the live bins the active ones at positive frequency. The table is allocated at
+construction from `spatial.far_field_exact` (`far_field_exact_weights`; zero unless the request
+reads an aperture statistic), grown at a call whose request has more exact rows, built on the
+device at the first call that needs it -- the disc's transform on the grid's centred positions with a
+coefficient-free `far_field_bessel_j1`, one batched Kokkos-FFT inverse 2-D transform per 64 MiB
+batch (`far_field_exact_build`), the real part times `(-1)^(ix+iy)` -- and rebuilt only when an
+exact row's centre, radius or scale row changes. `numpy_ref` forms the same weights with NumPy and
+SciPy in `FarFieldTables`, on the first call that reads them, and holds `E0` in its workspace.
 
 **The plane measure on `native`** (SEP 34, kernel schema 35). `native` measures every spatial field
 statistic by the medium's axial flux, as `collect_spatial` defines it, and reads the admittance
@@ -1671,12 +1707,21 @@ instead of the padded analytic signal's `2 n_to`, writes each node's retained bi
 the free leading rows of the modal time buffer (whose other bins stay zero: an
 out-of-place complex transform leaves its input as it was) and transforms the nodes
 (persistent full- and tail-chunk plans). The node
-transforms replace the modal ones one for one; the held radial plasma already projects
-after cropping, so both products cover only retained frequencies. Runs with an
-in-stage absorber or a Raman drive (which read the modal time field), dispersive
-responses and non-square maps keep the time-domain product. The two paths
-agree to rounding (a radial filament stage from the same state to about 1e-15 of its
-peak).
+transforms replace the modal ones one for one. The projection mirrors it (provider
+`<blas>-retained-interleaved-real` there too): each chunk transforms its nodes' real
+polarisation rows forward (persistent full- and tail-chunk plans, writing into the node
+field buffer, whose rows are dead between the response and the next chunk's
+synthesis), gathers their retained bins and accumulates the packed projection columns
+times those `2 n_omega` interleaved columns into a modal accumulator (ledger row
+`retained_projection`); after the last chunk the accumulator is scattered into the
+projected spectrum at `crop_index_`, and neither the modes' time rows (`projected` is
+zero) nor their forward transform exist. The projected spectrum's bins outside the crop
+stay zero, which only `projected_to_host` shows. The held radial plasma already projects
+after cropping and keeps its own path; runs with an embedded rule's coarse projection
+keep the time-domain projection. Runs with an in-stage absorber or a Raman drive (which
+read the modal time field), dispersive responses and non-square maps keep both
+time-domain products. The paths agree to rounding (a radial filament stage from the
+same state to about 1e-15 of its peak).
 
 **Raman on the node pipeline (host builds).** A scalar node field is
 `x_j = sum_m S_jm a_m` with a real static synthesis, so its Raman drive (`x_j^2`, or
@@ -1747,9 +1792,10 @@ reuse waiting for the space to drain; an Adams trial's step scalars fill slot 0 
 sample's slot 1, and the stage views turn to slot 1 for the source
 ([SEP 39](https://github.com/LupoLab/solprop/blob/main/docs/dev/seps/archive/sep-0039-native-adams-march.md) §6.7). A radial analytic field's node
 chunks take the interleaved real GEMM on a device as on the host, and a square radial
-analytic map synthesises its retained spectrum there too (the gather and the pad a thread
-per element, the chunk's padded rows zeroed first): the product covers `n_omega` complex
-columns rather than `n_to`, which halves the binary64 work that bounds a radial trial. On free space the split-step collar acts on the stored
+analytic map synthesises and projects its retained spectrum there too (the gathers, the
+pad and the scatter a thread per element, the chunk's padded rows zeroed first): each
+product covers `n_omega` complex columns rather than `n_to`, which halves the binary64
+work that bounds a radial trial. On free space the split-step collar acts on the stored
 transverse-spectrum columns (every build), and a device forms its factor once a step per
 sample. A free-space envelope's collar transforms those columns in place, a block of rows at
 a time, through no coarse buffer; the transform's normalisation goes with the factor. A
@@ -1773,14 +1819,15 @@ cross as stage scalars; z dependence alone is not a refusal.
 
 **The general modal route** is a second execution path beside the node pipeline
 (`src/response/general_modal.cpp`, `GeneralModalSource`), exactly as it is one in `numpy_ref`
-(§2). Per node chunk: the coarse-grid synthesis of the three Cartesian components from
+(§2). Per node chunk: the coarse-grid synthesis of the record's Cartesian components from
 the complex map `S`, placed into a zeroed fine spectrum; one complex inverse transform to
 the analytic signal; the rank-four contraction on the real field or on the analytic
 signal, as the record's `model_id` declares, with the component count a template
 parameter -- on the real field the reference's symmetric contraction (each node's
 coefficients formed once per team), on the analytic signal the dense one; the six symmetric pair histories on the doubled axis through the engine's Raman
 FFT provider (vDSP on macOS) and their two delayed tensors; one real forward transform of
-the real polarisation; and the projection with `Q`, accumulated over chunks, times
+the real polarisation (on an envelope grid, one complex forward transform of the complex
+polarisation, with no doubling on the way in); and the projection with `Q`, accumulated over chunks, times
 `-i omega`. The synthesis, the instantaneous contraction and the projection are team
 kernels over contiguous samples and bins, every sum in the reference's order. On a device
 the projection is its own kernel — whole teams, the rows split across threads and their
@@ -2055,7 +2102,9 @@ never ask for any of them).
 
 **The far-field pass** (§3.13) holds `far_field_partials` on the native backend, the band
 partials, `8 n_bands n_slots n_omega` bytes, which its `memory_ledger()` counts and so
-`Simulation.estimate` with it.
+`Simulation.estimate` with it. Exact apertures add `far_field_exact_weights`,
+`8 n_exact n_live n_x n_y` bytes and the live-bin tables, and `far_field_exact_build`, the build's
+batch of 2-D transforms; nonlinear apertures add `far_field_launch`, one field volume (SEP 53).
 `numpy_ref`'s reference pass allocates per call.
 
 **Statistics.** The modal power weight enters the statistics alone: `numpy_ref` evaluates

@@ -117,7 +117,7 @@ from solprop.backends.session import (
     check_preparation,
     statistics_unavailable,
 )
-from solprop.backends.spatial import FarFieldTables
+from solprop.backends.spatial import FarFieldTables, holds_launch
 from solprop.exceptions import (
     BackendError,
     ConvergenceError,
@@ -142,7 +142,7 @@ from solprop.translate.linop import power_weight_at
 from solprop.translate.modal import QUADRATURE_ALARM, warn_quadrature
 
 from . import _core, _counters, _transverse, _watch
-from ._load import Loaded
+from ._load import Loaded, lattice_record
 from ._march import (
     _BUDGET,
     _DIVERGED,
@@ -591,6 +591,7 @@ class NativeSession:
         self._calls_counted = 0
         self._poisoned = False
         self._abandoned: tuple[float, float] | None = None
+        self._inside_unit = False
         attach = getattr(stop, "attach", None)
         if callable(attach):
             self._detach = cast("Callable[[], None]", attach(self._native.request_stop))
@@ -634,6 +635,13 @@ class NativeSession:
         """
         driver = self._driver(backend)
         integrator = self._stepper.integrator
+        if start.resume and holds_launch(self._spec):
+            msg = (
+                "apertures with field='nonlinear' subtract the launch field carried to "
+                "each plane, and a resumed run does not carry it; start the run from "
+                "its launch"
+            )
+            raise BackendError(msg)
         # The load: the field, the noise and a fresh Adams record (`NativeBackend.
         # _load`); then a resume's ledgers and its method history, whose state replaces
         # the loaded one. The workspace puts the collar back in the stages.
@@ -697,6 +705,9 @@ class NativeSession:
             "edge": None
             if monitor is None or monitor.transverse is None
             else driver._edge_binding(monitor.transverse),
+            "lattice": lattice_record(
+                self._request.lattice, self._request.profile_path
+            ),
         }
 
     def _noise_readings(self, driver: Any) -> dict[str, object] | None:
@@ -1435,6 +1446,11 @@ class NativeSession:
         """
         return self._abandoned
 
+    @property
+    def inside_unit(self) -> bool:  # numpydoc ignore=RT01
+        """Whether :attr:`in_flight` is an open unit of an index profile's lattice."""
+        return self._inside_unit
+
     def close(self) -> None:
         """Release the native session and its backend; idempotent."""
         if self._detach is not None:
@@ -1679,10 +1695,17 @@ class NativeSession:
                 rows,
             )
         # A stop or failure without a ticket left a low-storage step in flight: the
-        # state is neither end of it and claims no checkpoint (SEP 47 section 5.5).
+        # state is neither end of it and claims no checkpoint (SEP 47 section 5.5). Or
+        # it failed inside a unit of a transverse index profile's lattice, where the
+        # state is not the field (SEP 57 section 4.4): the unit is reported.
         self._poisoned = ticket is None
         if self._poisoned:
-            self._abandoned = (event.z, self._abandoned_step(event))
+            self._inside_unit = bool(event.inside_unit)
+            self._abandoned = (
+                (float(event.unit_start), float(event.unit_length))
+                if self._inside_unit
+                else (event.z, self._abandoned_step(event))
+            )
         return Terminal(
             outcome,
             event.z,
