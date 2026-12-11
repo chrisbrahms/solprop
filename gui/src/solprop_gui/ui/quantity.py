@@ -372,9 +372,7 @@ class QuantityField(QWidget):
             if unit in self._choices():
                 self.units.set_unit(unit)
                 self.number.setText(number)
-        if value != self._value:
-            self._value = value
-            self.changed.emit(value)
+        self._take_typed(value)
 
     def _typed(self, _text: str) -> None:
         """Announce a number as it is typed; a partial one waits for more typing.
@@ -388,7 +386,23 @@ class QuantityField(QWidget):
             value = self.read()
         except RecipeError:
             return
-        if value is not None and value != self._value:
+        if value is not None:
+            self._take_typed(value)
+
+    def _take_typed(self, value: object) -> None:
+        """Hold a typed value, announced if it changed.
+
+        The box's text now stands for that value, so it becomes what `read` matches
+        against: otherwise the text first shown would still return the value it
+        showed, and typing it back after another value would be ignored.
+
+        Parameters
+        ----------
+        value : object
+            The value read from the box.
+        """
+        self._on_show = self.number.text().strip()
+        if value != self._value:
             self._value = value
             self.changed.emit(value)
 

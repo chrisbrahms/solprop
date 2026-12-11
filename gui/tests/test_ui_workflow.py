@@ -1158,6 +1158,33 @@ def test_a_box_shows_a_long_number_short_and_keeps_it_exact(qtbot: QtBot) -> Non
     assert _readable("not a number at all") == "not a number at all"
 
 
+def test_typing_back_the_value_first_shown_is_taken(qtbot: QtBot) -> None:
+    # 10 fs shown; the person deletes the 0 (1 fs) and types it again (10 fs).
+    live = QuantityField("s", "fs", live=True)
+    qtbot.addWidget(live)
+    edits: list[object] = []
+    live.changed.connect(edits.append)
+    live.set_value("10 fs")
+    for text in ("1", "10"):
+        live.number.setText(text)
+        live.number.textEdited.emit(text)
+    assert edits == ["1 fs", "10 fs"]
+    assert live.read() == "10 fs"
+    # The same when the box is read only as the person leaves it.
+    left = QuantityField("s", "fs")
+    qtbot.addWidget(left)
+    left.changed.connect(edits.append)
+    left.set_value("10 fs")
+    for text in ("1", "10"):
+        left.number.setText(text)
+        left._finished()
+    assert edits[-2:] == ["1 fs", "10 fs"]
+    # A rounded value shown and left alone still stands exactly.
+    left.set_value("1.3278075458959395 fs")
+    left._finished()
+    assert left.read() == "1.3278075458959395 fs"
+
+
 def design_stage(window: WorkflowWindow, qtbot: QtBot) -> DesignStage:
     window.home.tiles["design"].clicked.emit()
     stage = window.design
