@@ -25,7 +25,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox
+from PySide6.QtWidgets import QComboBox, QFormLayout, QLabel, QToolTip
 from pytestqt.qtbot import QtBot
 from solprop.service.messages import Reply
 from solprop.service.rdw_space import rdw_space, rdw_space_options, rdw_space_point
@@ -496,6 +496,22 @@ def _shown(stage: RdwStage, end: str) -> set[str]:
     }
 
 
+def _label_text(box: QFormLayout, row: int) -> str:
+    """The text of the label of a form row."""
+    item = box.itemAt(row, QFormLayout.ItemRole.LabelRole)
+    assert item is not None
+    label = item.widget()
+    assert isinstance(label, QLabel)
+    return label.text()
+
+
+def _cell_text(stage: RdwStage, row: int) -> str:
+    """The text of the first readout column at a row."""
+    item = stage.readout.item(row, 0)
+    assert item is not None
+    return item.text()
+
+
 def test_only_the_main_constraint_rows_show_the_rest_sit_under_more(
     stage: RdwStage,
 ) -> None:
@@ -513,8 +529,11 @@ def test_only_the_main_constraint_rows_show_the_rest_sit_under_more(
     more.click()
     assert _shown(stage, "in") == {"thickness", "preset", "lidt"}
     # The row order is the page's: thickness, material (the preset), LIDT.
-    box = stage.end_fields["in"]["thickness"].parentWidget().layout()
-    labels = [box.itemAt(i, box.ItemRole.LabelRole).widget().text() for i in range(3)]
+    parent = stage.end_fields["in"]["thickness"].parentWidget()
+    assert parent is not None
+    box = parent.layout()
+    assert isinstance(box, QFormLayout)
+    labels = [_label_text(box, i) for i in range(3)]
     assert [x.lower() for x in labels][1].startswith("preset")
     # A mirror shows its LIDT only; a fixed distance has nothing to hide.
     choice: QComboBox = stage._out_choice  # pyright: ignore[reportAttributeAccessIssue]
@@ -561,7 +580,7 @@ def test_a_point_reply_fills_one_readout_and_shows_the_key_numbers_in_a_tooltip(
 ) -> None:
     shown: list[str] = []
     monkeypatch.setattr(
-        rdw_stage.QToolTip,
+        QToolTip,
         "showText",
         lambda _pos, text, *_a, **_k: shown.append(text),
     )
@@ -569,7 +588,7 @@ def test_a_point_reply_fills_one_readout_and_shows_the_key_numbers_in_a_tooltip(
     reply = rdw_space_point(RdwInputs(options).point_payload(125e-6, 200e-6))
     bridge.answer(bridge.of("rdw_space_point")[-1][0], reply)
     assert stage.readout.columnCount() == 2
-    first = [stage.readout.item(r, 0).text() for r in range(5)]
+    first = [_cell_text(stage, r) for r in range(5)]
     assert first == [
         "Fission length",
         "Soliton order",
