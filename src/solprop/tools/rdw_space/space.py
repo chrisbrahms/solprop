@@ -58,11 +58,12 @@ from solprop.tools.rdw_space.constraints import (
     distance,
 )
 from solprop.tools.rdw_space.limits import (
+    NMinRule,
     Ratios,
     fission_length,
     loss_length,
     n_max,
-    n_min,
+    n_min_by_rule,
     ratios,
 )
 from solprop.tools.rdw_space.soliton_term import DEFAULT_SOLITON_TERM, SolitonTerm
@@ -111,6 +112,10 @@ class SpaceInputs:
         Mode indices. Default 1, 1.
     log_a, log_e : bool, optional
         Logarithmic radius or energy axis. Default ``False``.
+    n_min_rule : {'hisol', 'fixed'}, optional
+        How the minimum soliton order is found: HiSol ``Limits.Nmin``
+        (:func:`~solprop.tools.rdw_space.n_min`) or the fixed
+        :data:`~solprop.tools.rdw_space.N_MIN_FIXED`. Default ``"hisol"``.
     """
 
     gas: str
@@ -129,6 +134,7 @@ class SpaceInputs:
     m: int = 1
     log_a: bool = False
     log_e: bool = False
+    n_min_rule: NMinRule = "hisol"
 
     def __post_init__(self) -> None:
         """Check the numbers are positive and finite."""
@@ -488,6 +494,7 @@ class RdwSpace:
                 s_ion=inputs.s_ion,
                 s_loss=inputs.s_loss,
                 s_fiss=inputs.s_fiss,
+                n_min_rule=inputs.n_min_rule,
             )
         # No pressure past the equation of state: never a design there.
         allowed = result_ratios.allowed & ~beyond
@@ -585,7 +592,9 @@ class RdwSpace:
             "rho_a2": _finite_or_none(rho * a**2),
             "dbeta_nl": _finite_or_none(solved.dbeta_nl[0, 0]),
             "n": _finite_or_none(solved.order[0, 0]),
-            "n_min": n_min(c.wavelength_target, c.wavelength_pump, inputs.fwhm),
+            "n_min": n_min_by_rule(
+                inputs.n_min_rule, c.wavelength_target, c.wavelength_pump, inputs.fwhm
+            ),
             "n_max": _finite_or_none(
                 n_max(c, solved, radii, s_sf=inputs.s_sf, s_ion=inputs.s_ion)[0, 0]
             ),
@@ -627,6 +636,7 @@ class RdwSpace:
                 s_ion=inputs.s_ion,
                 s_loss=inputs.s_loss,
                 s_fiss=inputs.s_fiss,
+                n_min_rule=inputs.n_min_rule,
             )
         for name in ("loss", "fiss", "nmin", "nmax"):
             out[f"ratio_{name}"] = _finite_or_none(getattr(point_ratios, name)[0, 0])

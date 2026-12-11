@@ -17,12 +17,14 @@ Ratios below 1 are allowed. For the sech pulse of width parameter :math:`T_0`:
 
 - loss: :math:`S_{\rm fiss} L_{\rm fiss} / (L_{\rm loss}/S_{\rm loss})`;
 - fission: :math:`S_{\rm fiss} L_{\rm fiss} / L_{\rm avail}`;
-- minimum order: :math:`N_{\rm min}/N`;
+- minimum order: :math:`N_{\rm min}/N`, with :math:`N_{\rm min}` by the rule
+  :data:`NMinRule` names (HiSol's formula, or the fixed :data:`N_MIN_FIXED`);
 - maximum order: :math:`N/N_{\rm max}`.
 """
 
 import math
 from dataclasses import dataclass
+from typing import Final, Literal, get_args
 
 import numpy as np
 from jaxtyping import Bool, Float
@@ -32,17 +34,30 @@ from solprop.tools.rdw_space.constants import GasConstants
 from solprop.tools.rdw_space.solve import Solved
 
 __all__ = [
+    "N_MIN_FIXED",
+    "N_MIN_RULES",
+    "NMinRule",
     "Ratios",
     "fission_length",
     "loss_length",
     "n_max",
     "n_min",
+    "n_min_by_rule",
     "ratios",
 ]
 
 # Replaces the factor 3 of the critical power (Fibich and Gaeta, Opt. Lett. 25, 335
 # (2000)), as HiSol Limits.jl ``Nmax_sf`` does.
 _CRITICAL_POWER_FACTOR = 1.86225
+
+NMinRule = Literal["hisol", "fixed"]
+"""How the minimum soliton order is found: HiSol's formula (:func:`n_min`) or fixed."""
+
+N_MIN_RULES: Final[tuple[str, ...]] = get_args(NMinRule)
+"""The accepted :data:`NMinRule` values, the default first."""
+
+N_MIN_FIXED: Final = 1.5
+"""The minimum soliton order of the ``"fixed"`` rule, dimensionless."""
 
 
 def n_min(wavelength_target: float, wavelength_pump: float, fwhm: float) -> float:
@@ -71,6 +86,40 @@ def n_min(wavelength_target: float, wavelength_pump: float, fwhm: float) -> floa
     """
     log_ratio = math.log10(wavelength_pump / wavelength_target)
     return 1.15 + (0.04 + 0.3 * log_ratio) * C * fwhm / wavelength_pump
+
+
+def n_min_by_rule(
+    rule: NMinRule, wavelength_target: float, wavelength_pump: float, fwhm: float
+) -> float:
+    """Return the minimum soliton order by the chosen rule.
+
+    Parameters
+    ----------
+    rule : {'hisol', 'fixed'}
+        ``"hisol"`` for :func:`n_min`, ``"fixed"`` for :data:`N_MIN_FIXED` whatever
+        the wavelengths and duration.
+    wavelength_target : float
+        Target (dispersive wave) wavelength in m.
+    wavelength_pump : float
+        Pump wavelength in m.
+    fwhm : float
+        Pulse FWHM in s.
+
+    Returns
+    -------
+    float
+        The minimum soliton order, dimensionless.
+
+    Examples
+    --------
+    >>> n_min_by_rule("fixed", 160e-9, 800e-9, 10e-15)
+    1.5
+    >>> round(n_min_by_rule("hisol", 160e-9, 800e-9, 10e-15), 3)
+    2.086
+    """
+    if rule == "fixed":
+        return N_MIN_FIXED
+    return n_min(wavelength_target, wavelength_pump, fwhm)
 
 
 def n_max(
@@ -211,6 +260,7 @@ def ratios(
     s_ion: float = 10.0,
     s_loss: float = 1.0,
     s_fiss: float = 1.5,
+    n_min_rule: NMinRule = "hisol",
 ) -> Ratios:
     """Return the four design ratios, as HiSol ``maxlength_limitratios``.
 
@@ -223,12 +273,15 @@ def ratios(
     a : numpy.ndarray
         Core radii in m, shape ``(na,)``.
     fwhm : float
-        Pulse FWHM in s (for `n_min`).
+        Pulse FWHM in s (for :func:`n_min`).
     flength : numpy.ndarray
         Available fibre length in m at every point, shape ``(ne, na)`` (from the
         input and output constraints).
     s_sf, s_ion, s_loss, s_fiss : float, optional
         Safety factors: self-focusing 5, ionisation 10, loss 1, fission 1.5 (HiSol).
+    n_min_rule : {'hisol', 'fixed'}, optional
+        How the minimum soliton order is found (:func:`n_min_by_rule`). Default
+        ``"hisol"``.
 
     Returns
     -------
@@ -238,7 +291,8 @@ def ratios(
     l_fiss = fission_length(solved)
     loss = (s_fiss * l_fiss) / (loss_length(c, a) / s_loss)
     fiss = (s_fiss * l_fiss) / flength
-    nmin = n_min(c.wavelength_target, c.wavelength_pump, fwhm) / solved.order
+    order_min = n_min_by_rule(n_min_rule, c.wavelength_target, c.wavelength_pump, fwhm)
+    nmin = order_min / solved.order
     nmax = solved.order / n_max(c, solved, a, s_sf=s_sf, s_ion=s_ion)
     below = (loss < 1.0) & (fiss < 1.0) & (nmin < 1.0) & (nmax < 1.0)
     allowed = below & solved.ok & ~solved.no_soliton

@@ -47,8 +47,9 @@ and one packed ``uint8`` grid, 4.5 MB and about 1 ms to pickle at 512 x 512.
 :class:`~solprop.tools.rdw_space.SpaceInputs`, in SI units (m, s, J), under solprop's
 own names: ``gas``, ``wavelength_target``, ``wavelength_pump``, ``fwhm``,
 ``max_length``, ``input_constraint``, ``output_constraint``, and optionally ``s_sf``,
-``s_ion``, ``s_fiss``, ``s_loss``, ``kind``, ``n``, ``m``, ``log_a``, ``log_e``. A
-constraint is ``{"type": "none"}``, ``{"type": "fixed", "distance": m}``,
+``s_ion``, ``s_fiss``, ``s_loss``, ``kind``, ``n``, ``m``, ``log_a``, ``log_e``,
+``n_min_rule`` (``"hisol"`` default or ``"fixed"``). A constraint is
+``{"type": "none"}``, ``{"type": "fixed", "distance": m}``,
 ``{"type": "damage", "wavelength_ref": m, "lidt": J/m^2, "s_fluence": ..,
 "conversion": ..}`` or ``{"type": "window", ...}`` with the fields of
 :class:`~solprop.tools.rdw_space.WindowConstraint` (``wavelength_ref``, ``material``,
@@ -94,6 +95,8 @@ from solprop.service._payload import Payload
 from solprop.service.waveguide import design_recipe
 from solprop.tools import lambda_rdw
 from solprop.tools.rdw_space import (
+    N_MIN_FIXED,
+    N_MIN_RULES,
     Constraint,
     DamageConstraint,
     FixedConstraint,
@@ -264,12 +267,23 @@ def _inputs(raw: object) -> SpaceInputs:
             raise _bad(f"inputs.{key}", "is required")
         given[key] = _constraint(given[key], f"inputs.{key}")
     for key, value in given.items():
-        if key not in ("input_constraint", "output_constraint", "gas", "kind"):
+        if key not in (
+            "input_constraint",
+            "output_constraint",
+            "gas",
+            "kind",
+            "n_min_rule",
+        ):
             given[key] = _scalar(key, value)
     if not isinstance(given.get("gas"), str):
         raise _bad("inputs.gas", f"must be a gas name, got {given.get('gas')!r}")
     if given.get("kind", "HE") not in ("HE", "TE", "TM"):
         raise _bad("inputs.kind", f"must be HE, TE or TM, got {given['kind']!r}")
+    if given.get("n_min_rule", "hisol") not in N_MIN_RULES:
+        raise _bad(
+            "inputs.n_min_rule",
+            f"must be one of {list(N_MIN_RULES)}, got {given['n_min_rule']!r}",
+        )
     try:
         return SpaceInputs(**given)  # pyright: ignore[reportArgumentType]
     except TypeError as error:  # a missing required field
@@ -770,6 +784,10 @@ _TERM_LABELS: Final = {
     "novoa": "Luna PR #425 (after Novoa et al., PRL 115, 033901 (2015))",
     "none": "None (linear limit, HiSol)",
 }
+_N_MIN_LABELS: Final = {
+    "hisol": "HiSol (1.15 + (0.04 + 0.3 log10(λ₀/λ_RDW)) cτ/λ₀)",
+    "fixed": f"Fixed (N = {N_MIN_FIXED})",
+}
 
 
 def _constraint_type(name: str) -> dict[str, object]:
@@ -841,7 +859,8 @@ def rdw_space_options(payload: Payload) -> dict[str, object]:  # noqa: ARG001
         ``window_presets``: a list of dicts ``name``, ``n2`` (m^2/W),
         ``elastic_limit`` (Pa), ``source``; ``defaults``: the optional
         :class:`~solprop.tools.rdw_space.SpaceInputs` fields with their defaults;
-        ``soliton_terms``: dicts ``name``, ``label``, ``default``; ``limits``:
+        ``soliton_terms`` and ``n_min_rules``: dicts ``name``, ``label``,
+        ``default``; ``limits``:
         ``points`` and ``axis_entries``, each ``{"min", "max"}``.
     """
     defaults = {
@@ -862,6 +881,14 @@ def rdw_space_options(payload: Payload) -> dict[str, object]:  # noqa: ARG001
         "soliton_terms": [
             {"name": name, "label": _TERM_LABELS[name], "default": name == "solprop"}
             for name in _TERMS
+        ],
+        "n_min_rules": [
+            {
+                "name": name,
+                "label": _N_MIN_LABELS[name],
+                "default": name == defaults["n_min_rule"],
+            }
+            for name in N_MIN_RULES
         ],
         "limits": {
             "points": {"min": 2, "max": MAX_POINTS},

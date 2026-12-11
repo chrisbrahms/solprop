@@ -476,6 +476,17 @@ def test_a_constraint_type_swaps_its_rows(
     assert stage.end_fields["out"] == {}
 
 
+def test_the_minimum_order_rule_box_sends_its_choice(
+    qtbot: QtBot, stage: RdwStage, bridge: StubBridge
+) -> None:
+    box: QComboBox = stage.form.n_min_rule
+    assert box.currentData() == "hisol"
+    assert [box.itemData(i) for i in range(box.count())] == ["hisol", "fixed"]
+    box.setCurrentIndex(box.findData("fixed"))
+    qtbot.waitUntil(lambda: len(bridge.of("rdw_space")) >= 1, timeout=2000)
+    assert bridge.of("rdw_space")[-1][2]["inputs"]["n_min_rule"] == "fixed"
+
+
 def _shown(stage: RdwStage, end: str) -> set[str]:
     """The constraint rows of an end a person sees without opening *More*."""
     return {

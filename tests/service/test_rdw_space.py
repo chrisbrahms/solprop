@@ -387,6 +387,7 @@ def test_a_masked_point_has_flags_and_no_recipe() -> None:
         ({"fwhm": "10 fs"}, "inputs.fwhm"),
         ({"fwhm": -1.0}, "inputs"),
         ({"kind": "XX"}, "inputs.kind"),
+        ({"n_min_rule": "luna"}, "inputs.n_min_rule"),
         ({"n": 1.5}, "inputs.n"),
         ({"log_a": 1}, "inputs.log_a"),
         ({"wobble": 1.0}, "inputs.wobble"),
@@ -719,6 +720,7 @@ def test_the_defaults_are_the_space_input_defaults() -> None:
         "m": 1,
         "log_a": False,
         "log_e": False,
+        "n_min_rule": "hisol",
     }
     assert set(defaults) == {
         f.name
@@ -734,6 +736,20 @@ def test_the_defaults_are_the_space_input_defaults() -> None:
             "output_constraint",
         )
     }
+
+
+def test_the_minimum_order_rules_are_listed_and_hisol_is_the_default() -> None:
+    rules = options()["n_min_rules"]
+    assert [r["name"] for r in rules] == ["hisol", "fixed"]
+    assert [r["name"] for r in rules if r["default"]] == ["hisol"]
+    assert next(r["label"] for r in rules if r["name"] == "fixed") == "Fixed (N = 1.5)"
+
+
+@pytest.mark.medium
+def test_the_fixed_rule_reaches_the_point_readout() -> None:
+    point = _point(n_min_rule="fixed")
+    assert point["n_min"] == 1.5
+    assert point["ratio_nmin"] == pytest.approx(1.5 / point["n"])
 
 
 def test_the_soliton_terms_are_accepted_and_one_is_the_default() -> None:

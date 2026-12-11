@@ -60,6 +60,7 @@ def test_the_starting_values_build_this_payload(model: RdwInputs) -> None:
             "max_length": 5.0,
             "input_constraint": WINDOW,
             "output_constraint": WINDOW,
+            "n_min_rule": "hisol",
         },
         "points": 96,
         "soliton_term": "solprop",
@@ -229,6 +230,7 @@ def test_optional_inputs_flags_and_axes(model: RdwInputs) -> None:
     model.set("n", "2")
     model.set_flag("log_a", True)
     model.soliton_term = "none"
+    model.n_min_rule = "fixed"
     model.points = 12
     model.axes = (np.array([50e-6, 100e-6]), np.array([10e-6, 100e-6, 200e-6]))
     payload = model.to_payload()
@@ -241,6 +243,7 @@ def test_optional_inputs_flags_and_axes(model: RdwInputs) -> None:
         True,
     )
     assert "log_e" not in inputs
+    assert inputs["n_min_rule"] == "fixed"
     assert payload["axes"] == {"a": [50e-6, 100e-6], "energy": [10e-6, 100e-6, 200e-6]}
     assert (payload["points"], payload["soliton_term"]) == (12, "none")
     assert model.flag("log_a") is True

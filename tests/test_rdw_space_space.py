@@ -378,6 +378,21 @@ def test_soliton_term_enters_only_the_density_solve(monkeypatch):
         )
 
 
+def test_the_fixed_minimum_order_reruns_only_tier_3_and_widens_the_region():
+    # With 10 fs at 800 nm HiSol's N_min is 2.09, so the fixed 1.5 allows more.
+    space = RdwSpace()
+    hisol = space.compute(_inputs(), 24)
+    pinned = (hisol.a, hisol.energy)
+    hisol = space.compute(_inputs(), 24, axes=pinned)
+    fixed = space.compute(_inputs(n_min_rule="fixed"), 24, axes=pinned)
+    assert fixed.computed_tiers == (3,)
+    np.testing.assert_allclose(fixed.ratios.nmin, 1.5 / fixed.solved.order)
+    assert np.all(fixed.ratios.allowed[hisol.ratios.allowed])
+    assert fixed.ratios.allowed.sum() > hisol.ratios.allowed.sum()
+    point = space.point(_inputs(n_min_rule="fixed"), 100e-6, 1e-4)
+    assert point["n_min"] == 1.5
+
+
 def test_shock_term_density_lies_between_solprop_and_novoa():
     # For a target bluer than the pump the shock term is solprop's times
     # omega_target / omega_pump > 1 and half of novoa's, so its density is between.

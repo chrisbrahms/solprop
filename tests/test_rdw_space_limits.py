@@ -13,10 +13,12 @@ from solprop.constants import C
 from solprop.tools.rdw_space import solve_rho
 from solprop.tools.rdw_space.constants import gas_constants
 from solprop.tools.rdw_space.limits import (
+    N_MIN_FIXED,
     fission_length,
     loss_length,
     n_max,
     n_min,
+    n_min_by_rule,
     ratios,
 )
 
@@ -94,6 +96,28 @@ def test_single_point_formulas_written_out(helium):
         x < 1 for x in (r.loss[0, 0], r.fiss[0, 0], r.nmin[0, 0], r.nmax[0, 0])
     )
     assert bool(r.allowed[0, 0]) == expected_allowed
+
+
+def test_the_fixed_rule_gives_one_and_a_half_whatever_the_pulse():
+    for fwhm in (3e-15, 10e-15, 30e-15):
+        assert n_min_by_rule("fixed", WAVELENGTH_TARGET, WAVELENGTH_PUMP, fwhm) == 1.5
+    assert N_MIN_FIXED == 1.5
+    hisol = n_min_by_rule("hisol", WAVELENGTH_TARGET, WAVELENGTH_PUMP, FWHM)
+    assert hisol == n_min(WAVELENGTH_TARGET, WAVELENGTH_PUMP, FWHM)
+
+
+def test_the_rule_changes_only_the_minimum_order_ratio(helium):
+    a = np.array([60e-6, 100e-6, 150e-6])
+    energy = np.array([3e-5, 1e-4, 3e-4])
+    solved = solve_rho(helium, a, energy, FWHM)
+    flength = np.full((3, 3), 0.5)
+    hisol = ratios(helium, solved, a, FWHM, flength)
+    fixed = ratios(helium, solved, a, FWHM, flength, n_min_rule="fixed")
+    np.testing.assert_allclose(fixed.nmin, 1.5 / solved.order)
+    expected_hisol = n_min(WAVELENGTH_TARGET, WAVELENGTH_PUMP, FWHM) / solved.order
+    np.testing.assert_allclose(hisol.nmin, expected_hisol)
+    for name in ("loss", "fiss", "nmax"):
+        np.testing.assert_array_equal(getattr(fixed, name), getattr(hisol, name))
 
 
 def test_masked_points_are_never_allowed(helium):

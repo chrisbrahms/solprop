@@ -228,6 +228,13 @@ class RdwForm(QWidget):
         self.term.setCurrentIndex(self.term.findData(model.soliton_term))
         self.term.currentIndexChanged.connect(self._term_chosen)
         mode.addRow("Soliton term", self.term)
+        self.n_min_rule = QComboBox()
+        self.n_min_rule.setObjectName("rdw-n-min-rule")
+        for entry in options["n_min_rules"]:  # pyright: ignore[reportGeneralTypeIssues]
+            self.n_min_rule.addItem(str(entry["label"]), str(entry["name"]))
+        self.n_min_rule.setCurrentIndex(self.n_min_rule.findData(model.n_min_rule))
+        self.n_min_rule.currentIndexChanged.connect(self._n_min_rule_chosen)
+        mode.addRow("Minimum soliton order", self.n_min_rule)
         column.addLayout(mode)
         self.log_a = QCheckBox("Logarithmic radius axis")
         self.log_e = QCheckBox("Logarithmic energy axis")
@@ -419,6 +426,12 @@ class RdwForm(QWidget):
         """Take the soliton term chosen."""
         if self.model is not None:
             self.model.soliton_term = str(self.term.currentData())
+            self.edited.emit()
+
+    def _n_min_rule_chosen(self, _index: int) -> None:
+        """Take the minimum-order rule chosen."""
+        if self.model is not None:
+            self.model.n_min_rule = str(self.n_min_rule.currentData())
             self.edited.emit()
 
     def _flag(self, name: str, on: bool) -> None:

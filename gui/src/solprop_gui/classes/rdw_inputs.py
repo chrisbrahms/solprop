@@ -119,7 +119,7 @@ class RdwInputs:
     ----------
     options : Mapping
         The kernel's ``rdw_space_options`` reply: the constraint types and fields, the
-        window presets, the soliton terms and the limits.
+        window presets, the soliton terms, the minimum-order rules and the limits.
 
     Attributes
     ----------
@@ -127,6 +127,8 @@ class RdwInputs:
         The options reply the model was built with.
     soliton_term : str
         The soliton term to ask for.
+    n_min_rule : str
+        The rule for the minimum soliton order to ask for.
     points : int
         The grid points per axis to ask for.
     axes : tuple of numpy.ndarray or None
@@ -157,6 +159,8 @@ class RdwInputs:
         }
         terms: Sequence[Mapping[str, object]] = options["soliton_terms"]  # pyright: ignore[reportAssignmentType]
         self.soliton_term: str = next(str(t["name"]) for t in terms if t["default"])
+        rules: Sequence[Mapping[str, object]] = options["n_min_rules"]  # pyright: ignore[reportAssignmentType]
+        self.n_min_rule: str = next(str(r["name"]) for r in rules if r["default"])
         limits: Mapping[str, Mapping[str, int]] = options["limits"]  # pyright: ignore[reportAssignmentType]
         self.points: int = min(96, limits["points"]["max"])
         self.axes: tuple[np.ndarray, np.ndarray] | None = None
@@ -397,6 +401,7 @@ class RdwInputs:
         for name, value in self._flags.items():
             if value:
                 out[name] = True
+        out["n_min_rule"] = self.n_min_rule
         return out
 
     def to_payload(self) -> dict[str, object]:
