@@ -443,7 +443,8 @@ def test_state_validation(grid: EnvelopeGrid, air: SpatialMedium, beam: BeamFact
     space = RadialGrid(1e-3, 16)
     zero = np.zeros((16, 1, grid.n_omega), complex)
     # A line is a field plane per metre of y (SEP 62 line-grid transport).
-    assert SpatialState(grid, LineGrid(1e-3, 16), zero, air).space.n_y == 1
+    line = SpatialState(grid, LineGrid(1e-3, 16), zero, air).space
+    assert isinstance(line, LineGrid) and line.n_y == 1
     with pytest.raises(CouplingError, match="shape"):
         SpatialState(grid, space, np.zeros((15, 1, grid.n_omega), complex), air)
     outside = zero.copy()
