@@ -105,7 +105,8 @@ def outside_index(
     ):
         msg = (
             "a face's outside medium must be lossless with a positive real index, got "
-            f"an index from {values[positive_bins][0]!r} to {values[positive_bins][-1]!r}"
+            f"an index from {values[positive_bins][0]!r} to "
+            f"{values[positive_bins][-1]!r}"
         )
         raise TranslationError(msg)
     return real
@@ -252,7 +253,7 @@ def transverse_to_sp(
         Shape (n_modes, n_omega).
     """
     _, eta, propagating = _outside(index, grid, space, 1)
-    omega, q_x, q_y = _sample_axes(grid, space)
+    _, q_x, q_y = _sample_axes(grid, space)
     s_hat, q_hat = sp_frame(q_x, q_y)
     cosine = np.where(propagating, eta / index[None, :], 1.0)
     root = np.sqrt(eta)
@@ -290,7 +291,7 @@ def sp_to_transverse(
         ``(E_x, E_y)`` in V/m, shape (n_modes, 2, n_omega).
     """
     _, eta, propagating = _outside(index, grid, space, 1)
-    omega, q_x, q_y = _sample_axes(grid, space)
+    _, q_x, q_y = _sample_axes(grid, space)
     s_hat, q_hat = sp_frame(q_x, q_y)
     cosine = eta / index[None, :]
     root = np.sqrt(np.where(propagating, eta, 1.0))

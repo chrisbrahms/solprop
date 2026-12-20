@@ -232,7 +232,7 @@ class LaunchState(NamedTuple):
     external: tuple[ExternalAccount, ...] = ()
 
 
-def crystal_launch_state(
+def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
     launch: CrystalLaunch,
     grid: TimeGrid,
     space: PlaneWaveGrid | FreeGrid,

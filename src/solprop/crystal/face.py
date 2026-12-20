@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 
 import numpy as np
-from jaxtyping import Bool, Float
+from jaxtyping import Bool, Float, Inexact
 
 from solprop.constants import EPS0, C
 from solprop.crystal.branches import FLUX_FORM
@@ -206,7 +206,7 @@ def outside_vectors(
     )
     vectors = np.stack([psi_s, psi_p], axis=-1) / root[..., None, None]
     vectors = np.where(propagating[..., None, None], vectors, 0.0)
-    return vectors, eta, propagating
+    return vectors, np.asarray(eta), np.asarray(propagating)
 
 
 def branch_vectors(
@@ -254,8 +254,8 @@ def branch_vectors(
 
 
 def overlap(
-    outside: Float[np.ndarray, "... 4 2"], inside: Float[np.ndarray, "... 4 2"]
-) -> Float[np.ndarray, "... 2 2"]:
+    outside: Inexact[np.ndarray, "... 4 2"], inside: Inexact[np.ndarray, "... 4 2"]
+) -> Inexact[np.ndarray, "... 2 2"]:
     """Return the overlap ``C = Psi_+^H G V_+ / (2 eps0 c)`` of two forward pairs.
 
     ``b = C a`` relates the outside equal-flux amplitudes to the inside ones across
