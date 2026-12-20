@@ -124,8 +124,9 @@ class SpatialState:
     grid : solprop.grid.TimeGrid
         Temporal grid of the spectrum.
     space : solprop.grid.RadialGrid or solprop.grid.FreeGrid
-        Transverse representation. A :class:`solprop.grid.LineGrid` (per unit
-        width) and a planar grid (slab amplitudes) are refused.
+        Transverse representation. A :class:`solprop.grid.LineGrid` is a line
+        uniform in y, measured per metre of y: its energies are J/m. A planar grid
+        (slab amplitudes) is refused.
     spectrum : numpy.ndarray
         Internal-convention Hankel/temporal spectrum in V m or Cartesian
         DFT/temporal spectrum in V/m, complex128, shape ``(n_modes, n_pol,
@@ -154,11 +155,11 @@ class SpatialState:
     def __post_init__(self) -> None:
         """Validate and freeze the representation, the spectrum and the frame."""
         space = self.space
-        if isinstance(space, LineGrid) or not isinstance(space, RadialGrid | FreeGrid):
+        if not isinstance(space, RadialGrid | FreeGrid):
             msg = (
-                "transport takes a radial or Cartesian field plane; a line grid "
-                "(per unit width) and a planar grid (slab amplitudes) are not field "
-                f"planes of a finite beam, got {type(space).__name__}"
+                "transport takes a radial, Cartesian or line field plane; a planar "
+                "grid (slab amplitudes) is not a field plane of a finite beam, got "
+                f"{type(space).__name__}"
             )
             raise CouplingError(msg)
         spectrum = np.array(self.spectrum, dtype=np.complex128, copy=True)
@@ -1183,6 +1184,18 @@ class Aperture:
                 "FreeGrid"
             )
             raise CouplingError(msg)
+        if isinstance(state.space, LineGrid) and self.shape not in (
+            "rectangle",
+            "half_plane_x_ge",
+            "half_plane_x_lt",
+        ):
+            msg = (
+                "a line plane (LineGrid) is uniform in y, so its aperture is a slit "
+                "(shape='rectangle', whose x width D_x is the slit's and whose y "
+                "edges must lie beyond the line) or a half-plane in x, not a "
+                f"{self.shape or 'circle'}"
+            )
+            raise CouplingError(msg)
         x, y = _nodes(state.space)
         if self.shape is None and self.extent is not None:
             msg = "extent is an ellipse's or a rectangle's; a circle has a radius"
@@ -1301,6 +1314,13 @@ class TransmissionMask:
             changes the modulus, or a function depends on the azimuth on a
             radial grid.
         """
+        if isinstance(state.space, LineGrid):
+            msg = (
+                "TransmissionMask does not take a line plane (LineGrid): a mask "
+                "evaluated at the line's one y sample would silently assume it is "
+                "uniform in y; use an Aperture slit or a Cartesian FreeGrid"
+            )
+            raise CouplingError(msg)
         band = _band(state.grid)
         omega = state.grid.omega[band]
         n_nodes = state.space.n_columns
@@ -1410,6 +1430,12 @@ class Alignment:
             measured = _measure(state, flux)
             return ElementResult(state, _report("Alignment(none)", measured, measured))
         space = state.space
+        if isinstance(space, LineGrid) and self.tilt[1] != 0:
+            msg = (
+                "a tilt in y takes a line plane (LineGrid) out of its x-z plane: a "
+                "line carries k_y = 0 only; use a Cartesian FreeGrid"
+            )
+            raise CouplingError(msg)
         result: ElementResult | None = None
         current = state
         if any(self.tilt):
@@ -1745,7 +1771,8 @@ def _mirror_image(
     shape = (space.n_y, space.n_x, *spectrum.shape[1:])
     samples = _to_field(space, spectrum).reshape(shape)
     for axis, count, flip in ((1, space.n_x, flips[0]), (0, space.n_y, flips[1])):
-        if flip < 0:
+        # A line is uniform in y: its one y sample is its own mirror image.
+        if flip < 0 and not (axis == 0 and isinstance(space, LineGrid)):
             if count % 2:
                 msg = (
                     "an odd sample count places no sample at zero, so the mirror "
@@ -2103,7 +2130,8 @@ class FreeSpace:
         The homogeneous medium of the gap; must be the plane's medium (a change of
         medium is a :class:`PlanarInterface`).
     output : solprop.grid.RadialGrid, solprop.grid.FreeGrid or None
-        Output plane of the same kind as the source; None keeps the source grid.
+        Output plane of the same kind as the source (a line for a line); None keeps
+        the source grid.
     output_method : {'angular', 'fresnel'}
         How an `output` plane is evaluated. Default ``'angular'``.
     band_limit : float or None
@@ -2182,7 +2210,7 @@ class FreeSpace:
             )
             raise CouplingError(msg)
         if self.output is not None and (
-            isinstance(self.output, LineGrid)
+            isinstance(self.output, LineGrid) != isinstance(state.space, LineGrid)
             or isinstance(self.output, RadialGrid)
             != isinstance(state.space, RadialGrid)
         ):
@@ -2528,8 +2556,10 @@ class _WrapCount:
             k_x = np.tile(space.k_x, space.n_y)[columns]
             k_y = np.repeat(space.k_y, space.n_x)[columns]
             half_x = space.n_x * float(space.x[1] - space.x[0]) / 2
-            half_y = space.n_y * float(space.y[1] - space.y[0]) / 2
-            ratios = [np.abs(k_x)[:, None] / half_x, np.abs(k_y)[:, None] / half_y]
+            ratios = [np.abs(k_x)[:, None] / half_x]
+            if not isinstance(space, LineGrid):  # a line has k_y = 0 and no y edge
+                half_y = space.n_y * float(space.y[1] - space.y[0]) / 2
+                ratios.append(np.abs(k_y)[:, None] / half_y)
         ratio = np.zeros(content.shape)
         positive = real > 0
         for part in ratios:
@@ -2584,6 +2614,8 @@ def _spacing(space: RadialGrid | FreeGrid) -> float:
     """
     if isinstance(space, RadialGrid):
         return float(np.max(np.diff(np.concatenate([[0.0], space.r]))))
+    if isinstance(space, LineGrid):
+        return float(space.x[1] - space.x[0])
     return max(float(space.x[1] - space.x[0]), float(space.y[1] - space.y[0]))
 
 
@@ -2618,7 +2650,12 @@ def _angular_output(
         return _to_spectrum(output, field_out)
     assert isinstance(output, FreeGrid)
     kernel_x = _interpolant(space.x, space.k_x, output.x)
-    kernel_y = _interpolant(space.y, space.k_y, output.y)
+    # A line's one y sample carries k_y = 0: its interpolant is the constant one.
+    kernel_y = (
+        np.ones((1, 1), dtype=np.complex128)
+        if isinstance(space, LineGrid)
+        else _interpolant(space.y, space.k_y, output.y)
+    )
     cube = spectrum.reshape(space.n_y, space.n_x, -1)
     n_inner = cube.shape[2]
     block = max(1, _CHUNK // max(1, space.n_y * output.n_x))
@@ -2696,6 +2733,14 @@ def _fresnel_bin(
     assert isinstance(output, FreeGrid)
     assert isinstance(source, FreeGrid)
     phase = k / (2 * distance)
+    if isinstance(source, LineGrid):
+        # The one-dimensional kernel sqrt(k/(2 pi i L)) e^{ikL} e^{ik(x-x')^2/2L} dx:
+        # the y integral of the plane's kernel over a field uniform in y.
+        root = np.sqrt(wavenumber / (2j * math.pi * distance))
+        line_scale = np.conj(root * np.exp(1j * wavenumber * distance))
+        kernel = np.exp(-1j * phase * np.subtract.outer(output.x, source.x) ** 2)
+        spacing = float(source.spatial_weights[0])
+        return line_scale * spacing * (kernel @ samples)
     kernel_x = np.exp(-1j * phase * np.subtract.outer(output.x, source.x) ** 2)
     kernel_y = np.exp(-1j * phase * np.subtract.outer(output.y, source.y) ** 2)
     area = float(source.spatial_weights[0])
