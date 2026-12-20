@@ -414,6 +414,7 @@ def test_two_tilts_on_a_cartesian_grid_keep_their_polarisation():
     b = outside_amplitudes(member, GRID, space, index)
     carrier = int(np.argmin(np.abs(np.asarray(GRID.omega) - 2 * math.pi * C / 800e-9)))
     field = sp_to_transverse(b, index, GRID, space)[:, :, carrier]
+    assert member.external is not None
     _, s_central, _ = central_polarisation(member.external)
     along = s_central[:2] / np.linalg.norm(s_central[:2])
     across = np.array([-along[1], along[0]])
