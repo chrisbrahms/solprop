@@ -84,6 +84,7 @@ from solprop.coupling.plane import (
     reference_at,
     space_record,
 )
+from solprop.coupling.plate import LinearPlate, RadialPlateWarning
 from solprop.coupling.port import (
     ENTRANCE_TOLERANCE,
     METRIC_TOLERANCE,
@@ -117,6 +118,7 @@ __all__ = [
     "FieldPlane",
     "FreeSpace",
     "InputPort",
+    "LinearPlate",
     "MetricKind",
     "Mirror",
     "NodalField",
@@ -131,6 +133,7 @@ __all__ = [
     "PlaneProvenance",
     "PlaneReference",
     "PolarisationTransform",
+    "RadialPlateWarning",
     "RegridReport",
     "ScalarModeBasis",
     "SpectralCalibration",
