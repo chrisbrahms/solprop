@@ -3063,6 +3063,7 @@ def _assembled(
         stats_spec=settings.stats,
         branches=None if handed is None else handed[0],
         branches_inputs=None if handed is None else handed[1],
+        handed_over=spec.launch_state.handed_over,
     )
 
 

@@ -47,9 +47,8 @@ from solprop.processing.crystal_exit import crystal_exit
 from solprop.pulses import GaussianPulse, SpatialPulse
 from solprop.spatial import SpatialMedium
 from solprop.stepper import PIController
-from solprop.translate import crystal_assembly, crystal_launch
+from solprop.translate import crystal_launch
 from solprop.translate.crystal_face import equal_flux_energy
-from solprop.translate.problem import PropagationProblem
 
 AIR = SpatialMedium(material=1.0 + 0j)
 """A dispersionless outside medium of index 1."""
@@ -189,57 +188,32 @@ def test_a_crystal_file_needs_its_exit_face():
 
 @pytest.mark.medium
 @pytest.mark.parametrize("chi3", [None, CHI3])
-def test_split_run_equals_one_run_but_for_the_product_box(chi3):
+def test_split_run_equals_one_run_within_the_step_tolerance(chi3):
     # V11. The half run's exit plane re-enters an identical crystal through a
-    # reflectionless face. The launch cuts the plane at SEP 8's product box, as the
-    # seam requires of every launch; a run holds light beyond the box, so the split
-    # run departs from the one run by about the root of the share cut there (to a
-    # few per cent: the cut light would have mixed on in the one run).
+    # reflectionless face. A run holds light beyond SEP 8's product box; a state
+    # handed over from a plane is exempt from the box (the mask alone applies), so
+    # it is launched as given, and the split run is the one run to well within its
+    # step tolerance, the two faces cancelling to rounding.
     face = Face(AIR, "reflectionless")
-    exit_plane = field_plane(_one(LENGTH / 2, chi3), exit=face)
+    half = _one(LENGTH / 2, chi3)
+    exit_plane = field_plane(half, exit=face)
     simulation, split = _run(
-        CrystalLaunch.plane(exit_plane, model="reflectionless"),
-        LENGTH / 2,
-        chi3=chi3,
-        budget=1e-6,
+        CrystalLaunch.plane(exit_plane, model="reflectionless"), LENGTH / 2, chi3=chi3
     )
-    removed = _spec(simulation).launch_state.removed_share
-    assert 0.0 < removed < 1e-6
-    error = _relative(_last(_one(LENGTH, chi3)), _last(split))
-    assert error == pytest.approx(math.sqrt(removed), rel=0.05)
-    assert error > 100 * RTOL
+    realised = _spec(simulation).launch_state
+    assert realised.handed_over
+    assert realised.removed_share == 0.0
+    # The half run's state does hold light outside the box, which a cut would drop.
+    box = crystal_launch.product_box(SPACE, CUT.product_margin)
+    assert np.any(np.asarray(realised.state)[~box] != 0.0)
+    assert _relative(_last(half), np.asarray(realised.state)) < 1e-15
+    assert _relative(_last(_one(LENGTH, chi3)), _last(split)) < RTOL
     # The receiving run's planes carry the sender's delay: its exit plane is
     # referenced as the one run's is.
     whole = field_plane(_one(LENGTH, chi3), exit=face)
     second = field_plane(split, exit=face)
     assert second.reference.delay == pytest.approx(whole.reference.delay, rel=1e-12)
     assert second.provenance.lineage[-1] == exit_plane.provenance.source
-
-
-@pytest.mark.medium
-def test_split_run_equals_one_run_within_the_step_tolerance_without_the_box(
-    monkeypatch,
-):
-    # V11 as the SEP states it: with the launch's product-box cut and the seam's
-    # refusal of light outside the box both lifted, the split run is the one run to
-    # well within its step tolerance, and the two faces cancel to rounding.
-    face = Face(AIR, "reflectionless")
-    half = _one(LENGTH / 2, CHI3)
-    whole = _last(_one(LENGTH, CHI3))  # both run before the box is lifted
-    exit_plane = field_plane(half, exit=face)
-    monkeypatch.setattr(
-        crystal_launch,
-        "product_box",
-        lambda space, margin: np.ones(space.n_columns, dtype=bool),
-    )
-    monkeypatch.setattr(crystal_assembly, "_refuse_crystal_launch", lambda *_: None)
-    monkeypatch.setattr(PropagationProblem, "_check_crystal_launch", lambda *_: None)
-    simulation, split = _run(
-        CrystalLaunch.plane(exit_plane, model="reflectionless"), LENGTH / 2, chi3=CHI3
-    )
-    launched = np.asarray(_spec(simulation).launch_state.state)
-    assert _relative(_last(half), launched) < 1e-15
-    assert _relative(whole, _last(split)) < RTOL
 
 
 def _ordinary_index(wavelength: float) -> float:

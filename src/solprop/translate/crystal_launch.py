@@ -213,7 +213,8 @@ class LaunchState(NamedTuple):
     state : numpy.ndarray
         The branch amplitudes, complex128, shape ``(n_modes, 2, n_omega)``, kernel
         convention, equal-flux V/m (branch 0 the slow one); exactly zero off the
-        sample mask and outside the product box.
+        sample mask, and outside the product box but for what a plane member put
+        there (`handed_over`).
     removed_share : float
         The largest share, over the members, of a member's weighted squared field
         norm in the active band that was zeroed off the mask or outside the box;
@@ -231,6 +232,11 @@ class LaunchState(NamedTuple):
         The reference of the run's time origin: the first plane member's, to which
         every later plane member is re-referenced (SEP 62 Q2); None without a plane
         member (the run's own origin, zero).
+    handed_over : bool
+        Whether a member was launched from a plane. Such a member is a state another
+        run held, which fills columns beyond the product box as every run does: it
+        is cut at the mask alone, and the seam's box check is lifted for the run
+        (SEP 62 section 4.8). Every other member is still cut at the box.
     """
 
     state: Complex[np.ndarray, "n_modes 2 n_omega"]
@@ -239,6 +245,7 @@ class LaunchState(NamedTuple):
     budget: float
     external: tuple[ExternalAccount, ...] = ()
     origin: PlaneReference | None = None
+    handed_over: bool = False
 
 
 def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
@@ -409,7 +416,6 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
                 grid,
                 space,
                 tables,
-                kept=kept,
                 band=band,
                 box=box,
                 budget=budget,
@@ -484,7 +490,15 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
         removed = max(removed, share)
         state += _scaled(amplitudes, member, grid, column_weight, _energy_unit(space))
     return (
-        LaunchState(state, removed, condition, budget, tuple(accounts), origin),
+        LaunchState(
+            state,
+            removed,
+            condition,
+            budget,
+            tuple(accounts),
+            origin,
+            handed_over=origin is not None,
+        ),
         tables,
     )
 
@@ -566,7 +580,6 @@ def _from_plane(
     space: PlaneWaveGrid | FreeGrid,
     tables: BranchTables,
     *,
-    kept: Bool[np.ndarray, "n_modes n_omega"],
     band: Bool[np.ndarray, " n_omega"],
     box: Bool[np.ndarray, " n_modes"],
     budget: float,
@@ -576,8 +589,9 @@ def _from_plane(
 
     The plane's samples are re-referenced to `origin` (the identity for the first
     plane member), read as equal-flux s/p in the plane's medium, zeroed where the
-    crystal's mask, the product box or the medium cannot carry them (the share
-    judged against the budget, as for every member), and carried through the face.
+    crystal's mask or the medium cannot carry them (the share judged against the
+    budget, as for every member), and carried through the face. The product box does
+    not apply: the plane is a state another run held (SEP 62 section 4.8).
     """
     _refuse_plane(member, grid, space)
     launched = cast("PlaneLaunch", member.plane)
@@ -590,12 +604,12 @@ def _from_plane(
     )
     index = outside_index(outside, grid)
     maps = crystal_face_maps(outside, tables, grid, space, launched.model)
-    # The product box too, as SEP 8's seam refuses a launch outside it. A run's
-    # state fills columns beyond the box as it propagates (the box bounds what a
-    # launch puts in, not what a run holds), so a plane from another run is cut
-    # here, the share judged against the budget: a split run then departs from one
-    # run by that share (SEP 62 V11).
-    keep = kept & maps.propagating
+    # Not the product box: a run's state fills columns beyond the box as it
+    # propagates (the box bounds what a requested launch puts in, not what a run
+    # holds), so a plane from another run is used there as given, and the seam's box
+    # check is lifted for the run (`LaunchState.handed_over`). Cutting it would make
+    # a split run depart from one run by the root of the cut share (SEP 62 V11).
+    keep = tables.admitted & maps.propagating
     column_weight = np.asarray(space.spectral_weights, dtype=np.float64)
     share = _judged(field, keep, band, box, grid, column_weight, budget, member)
     formed, _ = transverse_to_sp(field, index, grid, space)

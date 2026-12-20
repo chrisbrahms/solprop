@@ -1048,12 +1048,11 @@ class PropagationProblem:
         """Refuse a launch with any sample off the mask or outside the product box.
 
         Exactly zero there (SEP 8 sections 4.5 and 6.7), as
-        :func:`_refuse_crystal_launch` states it.
+        :func:`_refuse_crystal_launch` states it; a state handed over from another
+        run's plane (``tables.handed_over``) off the mask alone (SEP 62 section 4.8).
         """
-        allowed = (
-            tables.admitted[:, np.newaxis, :]
-            & tables.product_box[:, np.newaxis, np.newaxis]
-        )
+        box = tables.product_box | tables.handed_over
+        allowed = tables.admitted[:, np.newaxis, :] & box[:, np.newaxis, np.newaxis]
         _refuse_crystal_launch(self.initial.field0, allowed)
 
     def _check_channel_mask(self, mask: Bool[np.ndarray, "n_modes n_omega"]) -> None:

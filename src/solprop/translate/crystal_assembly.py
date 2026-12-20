@@ -159,6 +159,7 @@ def assemble_crystal(
     branches: BranchTables | None = None,
     branches_inputs: tuple[object, ...] | None = None,
     unqualified_envelope: bool = False,
+    handed_over: bool = False,
 ) -> Translation:
     r"""Turn a χ⁽²⁾ crystal and its launch into a validated kernel problem (SEP 8).
 
@@ -219,8 +220,9 @@ def assemble_crystal(
         The initial branch amplitudes, complex, shape ``(space.n_columns, 2,
         grid.n_omega)``, equal-flux, in V/m, in the internal convention, columns
         ``x`` fastest and branch 0 the slow one. It must already be exactly zero off
-        the sample mask ``M`` (every inactive bin included) and in every column
-        outside the product box (:func:`~solprop.translate.crystal.product_box`).
+        the sample mask ``M`` (every inactive bin included) and, unless
+        `handed_over`, in every column outside the product box
+        (:func:`~solprop.translate.crystal.product_box`).
     frame : solprop.crystal.CrystalFrame
         The moving frame, which places the gauge's anchor.
     thresholds : solprop.crystal.CrystalThresholds
@@ -283,6 +285,11 @@ def assemble_crystal(
         rules are necessary, not sufficient: products leak across all bins there.
         The product rules, the margin and every other refusal still apply. Default
         False; no effect on a field grid.
+    handed_over : bool, optional
+        Whether `launch` holds a state handed over from another run's plane (SEP 62
+        section 4.8). Such a state fills columns beyond the product box, as a running
+        state does, and is checked against the mask alone; the tables record it
+        (``CrystalTables.handed_over``). Default False: the box applies.
 
     Returns
     -------
@@ -411,9 +418,10 @@ def assemble_crystal(
     _refuse_crystal_statistics(statistics, _kind(space), grid.kind)
     _refuse_custom_rate(absorber)
     # The box half of the launch's check, in the shared message, whose count here
-    # covers the samples outside the box alone; the mask half needs the tables.
+    # covers the samples outside the box alone; the mask half needs the tables. A
+    # handed-over state is exempt from the box (SEP 62 section 4.8).
     box = product_box(space, thresholds.product_margin)
-    _refuse_crystal_launch(state, box[:, np.newaxis, np.newaxis])
+    _refuse_crystal_launch(state, (box | handed_over)[:, np.newaxis, np.newaxis])
     branches = (
         branch_tiles(
             medium, orientation, grid, space, frame=frame, thresholds=thresholds
@@ -498,6 +506,7 @@ def assemble_crystal(
         thresholds=thresholds,
         chi3=0.0 if medium.chi3 is None else medium.chi3,
         **_carrier_tables(grid, medium.chi3),
+        handed_over=handed_over,
     )
     route = CrystalRoute(
         kind=_kind(space), transform=transform, tables=tables, transverse=design
