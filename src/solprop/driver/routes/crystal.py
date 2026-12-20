@@ -64,7 +64,7 @@ from solprop.crystal import (
     longitudinal_feedback_index,
     optic_axes,
 )
-from solprop.crystal.launch import CrystalLaunch
+from solprop.crystal.launch import CrystalLaunch, member_text
 from solprop.driver.crystal_record import (
     _remember_crystal_record,  # pyright: ignore[reportPrivateUsage] - the driver's own derivation
     crystal_record,
@@ -3523,12 +3523,7 @@ def launch_text(launch: CrystalLaunch, energy_unit: str, budget: float) -> str:
     str
         One part per member, then the unit and the budget.
     """
-    members = "; ".join(
-        f"{member.label} branch: {member.beam!r}"
-        if member.label is not None
-        else f"laboratory fields {member.jones!r}: {member.beam!r}"
-        for member in launch.members
-    )
+    members = "; ".join(member_text(member) for member in launch.members)
     return (
         f"{members}; energies read in {energy_unit}, each member rescaled to its "
         f"request; launch budget in force {budget!r} of a member's in-band field norm"

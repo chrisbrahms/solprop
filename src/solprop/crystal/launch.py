@@ -61,12 +61,14 @@ wavelength; any other launch states its frame.
 """
 
 import cmath
+import math
 import numbers
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, cast, get_args
 
 from solprop._display import Displayed, line
+from solprop.crystal.face import FaceModel
 from solprop.crystal.labels import BranchLabel
 from solprop.exceptions import CrystalError
 from solprop.pulses import (
@@ -78,8 +80,16 @@ from solprop.pulses import (
     SpatialPulse,
     SpatialPulseSum,
 )
+from solprop.spatial import SpatialMedium
 
-__all__ = ["CrystalLaunch", "LaunchLabel", "LaunchMember"]
+__all__ = [
+    "CrystalLaunch",
+    "ExternalBeam",
+    "LaunchLabel",
+    "LaunchMember",
+    "TiltModel",
+    "member_text",
+]
 
 type LaunchLabel = BranchLabel | Literal["slow", "fast"]
 """The branch of a labelled launch member: a polarisation label or a root order."""
@@ -90,6 +100,85 @@ _LABELS: tuple[str, ...] = (
     "fast",
 )
 """Every accepted label, polarisation labels first."""
+
+
+type TiltModel = Literal["frame", "screen"]
+"""How an outside beam's tilt is put on the face (SEP 62 section 6.4)."""
+
+
+@dataclass(frozen=True)
+class ExternalBeam:
+    """How a member launched from outside the crystal crosses its entrance face.
+
+    Attributes
+    ----------
+    angle : tuple of float
+        The external direction, two tilts ``(theta_x, theta_y)`` in rad: the beam's
+        axis is ``(sin(theta_x), sin(theta_y), sqrt(1 - sin^2(theta_x) -
+        sin^2(theta_y)))`` in the outside medium. A positive tilt puts the content
+        at physical ``q > 0``, stored ``k^(s) < 0``.
+    polarisation : str or tuple of complex
+        "s" or "p" of the beam's central plane of incidence (at normal incidence
+        "s" is ``y`` and "p" is ``x``), or an optics-convention Jones vector in
+        the beam's own transverse axes: the laboratory ``x`` and ``y`` carried by
+        the least rotation from ``z`` to the beam's axis.
+    outside : SpatialMedium
+        The homogeneous lossless medium before the face. The member's energy is
+        measured there, in the vector flux, before the face.
+    model : str
+        The face: "reflectionless" or "fresnel".
+    tilt_model : str
+        "frame" (default): the beam built in its own frame, its waist normal to
+        its axis, mapped exactly per plane wave with the Jacobian
+        ``k'_z / k_z``; Gaussian beams (``m = 1``) only. "screen": the waist given
+        in the face plane, tilted by the paraxial screen
+        ``exp(-i n omega / c (x sin(theta_x) + y sin(theta_y)))``.
+    """
+
+    angle: tuple[float, float]
+    polarisation: Literal["s", "p"] | tuple[complex, complex]
+    outside: SpatialMedium
+    model: FaceModel
+    tilt_model: TiltModel = "frame"
+
+    def __post_init__(self) -> None:
+        """Refuse a direction, polarisation, model or tilt model that is not one."""
+        angle = tuple(float(value) for value in self.angle)
+        sines = [math.sin(value) for value in angle]
+        if (
+            len(angle) != 2
+            or not all(math.isfinite(value) for value in angle)
+            or any(abs(value) >= math.pi / 2 for value in angle)
+            or sines[0] ** 2 + sines[1] ** 2 >= 1.0
+        ):
+            msg = (
+                "angle must be two finite tilts below pi/2 in magnitude with "
+                f"sin^2(theta_x) + sin^2(theta_y) < 1, got {self.angle!r}"
+            )
+            raise CrystalError(msg)
+        object.__setattr__(self, "angle", angle)
+        if isinstance(self.polarisation, str):
+            if self.polarisation not in {"s", "p"}:
+                msg = (
+                    "polarisation must be 's', 'p' or a Jones vector, got "
+                    f"{self.polarisation!r}"
+                )
+                raise CrystalError(msg)
+        else:
+            components = _two_components(self.polarisation)
+            if components is None or not any(components):
+                msg = (
+                    "a Jones polarisation needs two finite components, not both zero, "
+                    f"got {self.polarisation!r}"
+                )
+                raise CrystalError(msg)
+            object.__setattr__(self, "polarisation", components)
+        if self.model not in {"reflectionless", "fresnel"}:
+            msg = f"model must be 'reflectionless' or 'fresnel', got {self.model!r}"
+            raise CrystalError(msg)
+        if self.tilt_model not in {"frame", "screen"}:
+            msg = f"tilt_model must be 'frame' or 'screen', got {self.tilt_model!r}"
+            raise CrystalError(msg)
 
 
 @dataclass(frozen=True, eq=False)
@@ -113,6 +202,9 @@ class LaunchMember:
         For laboratory fields, the optics-convention ``(x, y)`` components: a
         spatial beam's own two-component Jones vector, or the one given beside a
         temporal pulse. None for a labelled member.
+    external : ExternalBeam or None
+        For a member launched from outside through the entrance face, how it
+        crosses; its label and jones are then None. None for an inside member.
 
     Raises
     ------
@@ -132,6 +224,7 @@ class LaunchMember:
     beam: SpatialPulse | Pulse
     label: LaunchLabel | None
     jones: tuple[complex, complex] | None = None
+    external: ExternalBeam | None = None
 
     def __post_init__(self) -> None:
         """Refuse a beam, label or polarisation the launch cannot carry."""
@@ -158,6 +251,9 @@ class LaunchMember:
         spatial = isinstance(beam, SpatialPulse)
         temporal = beam.temporal if isinstance(beam, SpatialPulse) else beam
         _refuse_non_energy(temporal)
+        if self.external is not None:
+            _refuse_external(self)
+            return
         if self.label is not None:
             if self.label not in _LABELS:
                 msg = f"label must be one of {_LABELS!r} or None, got {self.label!r}"
@@ -468,6 +564,73 @@ class CrystalLaunch(Displayed):
             vector = cast("tuple[complex, complex]", values)
         return cls((LaunchMember(beam, None, vector),))
 
+    @classmethod
+    def external(
+        cls,
+        beam: SpatialPulse | Pulse,
+        *,
+        angle: tuple[float, float],
+        polarisation: Literal["s", "p"] | tuple[complex, complex],
+        outside: SpatialMedium,
+        model: FaceModel,
+        tilt_model: TiltModel = "frame",
+    ) -> "CrystalLaunch":
+        """Return a launch of one beam from outside, through the entrance face.
+
+        The beam lies in `outside` and is untilted, undisplaced only by its own
+        `displacement`: its direction is `angle`. Its energy is measured in the
+        outside medium, in the vector flux, before the face (SEP 62 section 4.5);
+        what crosses is the request under a reflectionless face and the request less
+        the reflection under a Fresnel one.
+
+        Parameters
+        ----------
+        beam : SpatialPulse or Pulse
+            A scalar spatial beam with no tilt and no `propz`, or, on the plane wave
+            (normal incidence only), a temporal pulse.
+        angle : tuple of float
+            The external tilts ``(theta_x, theta_y)``, rad (:class:`ExternalBeam`).
+        polarisation : str or tuple of complex
+            "s", "p" or a Jones vector in the beam's own transverse axes.
+        outside : SpatialMedium
+            The medium before the face.
+        model : str
+            "reflectionless" or "fresnel".
+        tilt_model : str, optional
+            "frame" (default) or "screen" (:class:`ExternalBeam`).
+
+        Returns
+        -------
+        CrystalLaunch
+            The launch of one external member.
+
+        Raises
+        ------
+        CrystalError
+            As :class:`ExternalBeam` and :class:`LaunchMember`.
+
+        Examples
+        --------
+        >>> from solprop.crystal import CrystalLaunch
+        >>> from solprop.pulses import GaussianPulse, SpatialPulse
+        >>> from solprop.spatial import SpatialMedium
+        >>> beam = SpatialPulse(
+        ...     GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=1e-6), 100e-6)
+        >>> launch = CrystalLaunch.external(beam, angle=(0.05, 0.0),
+        ...     polarisation="p", outside=SpatialMedium(material=1.0 + 0j),
+        ...     model="reflectionless")
+        >>> launch.members[0].external.angle
+        (0.05, 0.0)
+        """
+        crossing = ExternalBeam(
+            angle=angle,
+            polarisation=polarisation,
+            outside=outside,
+            model=model,
+            tilt_model=tilt_model,
+        )
+        return cls((LaunchMember(beam, None, None, crossing),))
+
     def __add__(self, other: "CrystalLaunch") -> "CrystalLaunch":
         """Return the launch of both launches' members, this one's first.
 
@@ -500,10 +663,7 @@ class CrystalLaunch(Displayed):
         str
             For example ``CrystalLaunch(members=ordinary + fields)``.
         """
-        names = " + ".join(
-            "fields" if member.label is None else member.label
-            for member in self.members
-        )
+        names = " + ".join(_member_name(member) for member in self.members)
         return line("CrystalLaunch", [("members", names)])
 
     def _describe(self) -> tuple[str, list[tuple[str, object]]]:
@@ -512,17 +672,69 @@ class CrystalLaunch(Displayed):
         - Returns: the title and one ``(key, value)`` row per member.
         """
         rows: list[tuple[str, object]] = [
-            (
-                f"member {index}",
-                (
-                    f"{member.label} branch: {member.beam!r}"
-                    if member.label is not None
-                    else f"laboratory fields {member.jones!r}: {member.beam!r}"
-                ),
-            )
+            (f"member {index}", member_text(member))
             for index, member in enumerate(self.members)
         ]
         return "CrystalLaunch: the light launched into a crystal", rows
+
+
+def _member_name(member: LaunchMember) -> str:
+    """Return a member's short name: its label, "fields" or "external"."""
+    if member.external is not None:
+        return "external"
+    return "fields" if member.label is None else member.label
+
+
+def member_text(member: LaunchMember) -> str:
+    """Return a member's description, as a launch's record shows it.
+
+    Parameters
+    ----------
+    member : LaunchMember
+        The member.
+
+    Returns
+    -------
+    str
+        Its branch, laboratory fields or outside crossing, then its beam.
+    """
+    if member.external is not None:
+        crossing = member.external
+        return (
+            f"from outside at {crossing.angle!r} rad, {crossing.polarisation!r}, "
+            f"{crossing.model} face from {crossing.outside!r} ({crossing.tilt_model}):"
+            f" {member.beam!r}"
+        )
+    if member.label is not None:
+        return f"{member.label} branch: {member.beam!r}"
+    return f"laboratory fields {member.jones!r}: {member.beam!r}"
+
+
+def _refuse_external(member: LaunchMember) -> None:
+    """Refuse an external member with a label, a jones, a tilt or a `propz`."""
+    beam = member.beam
+    if member.label is not None or member.jones is not None:
+        msg = (
+            "a member launched from outside takes its polarisation from its "
+            "ExternalBeam: label and jones must be None, got "
+            f"{member.label!r} and {member.jones!r}"
+        )
+        raise CrystalError(msg)
+    if isinstance(beam, SpatialPulse):
+        if any(beam.tilt) or beam.propz != 0.0 or len(beam.jones) != 1:
+            msg = (
+                "a beam launched from outside is scalar, untilted and at its waist "
+                "at the face: its direction is the ExternalBeam's angle, got "
+                f"tilt={beam.tilt!r}, propz={beam.propz!r}, jones={beam.jones!r}"
+            )
+            raise CrystalError(msg)
+        external = cast("ExternalBeam", member.external)
+        if external.tilt_model == "frame" and beam.m != 1:
+            msg = (
+                "the 'frame' tilt model has the closed form of a Gaussian only (m = 1),"
+                f" got m={beam.m!r}: use tilt_model='screen'"
+            )
+            raise CrystalError(msg)
 
 
 def _refuse_non_energy(pulse: Pulse) -> None:

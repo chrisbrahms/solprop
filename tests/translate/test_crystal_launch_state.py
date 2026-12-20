@@ -1538,7 +1538,13 @@ def test_launch_returns_the_tables_it_built(kind, monkeypatch):
     for name in ("field_map", "admitted", "k_z"):
         assert getattr(tables, name).tobytes() == getattr(rebuilt, name).tobytes()
     assert tables.anchor_bin == rebuilt.anchor_bin
-    assert realised._fields == ("state", "removed_share", "condition", "budget")
+    assert realised._fields == (
+        "state",
+        "removed_share",
+        "condition",
+        "budget",
+        "external",
+    )
     assert not any(isinstance(value, BranchTables) for value in realised)
 
 

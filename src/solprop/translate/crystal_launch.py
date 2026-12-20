@@ -129,7 +129,12 @@ from solprop import fourier
 from solprop.constants import EPS0, C
 from solprop.crystal.frame import CrystalFrame, frame_group_delay
 from solprop.crystal.labels import BranchLabel, label_rule, root_of_label
-from solprop.crystal.launch import CrystalLaunch, LaunchLabel, LaunchMember
+from solprop.crystal.launch import (
+    CrystalLaunch,
+    ExternalBeam,
+    LaunchLabel,
+    LaunchMember,
+)
 from solprop.crystal.medium import CrystalMedium, CrystalOrientation
 from solprop.crystal.thresholds import CrystalThresholds
 from solprop.exceptions import PlaneNormalRequiredError, TranslationError
@@ -152,14 +157,49 @@ from solprop.translate.crystal import (
     TILE_SAMPLES,
     BranchTables,
     branch_tiles,
+    crystal_columns,
     product_box,
+)
+from solprop.translate.crystal_external import outside_amplitudes
+from solprop.translate.crystal_face import (
+    apply_entrance,
+    crystal_face_maps,
+    equal_flux_energy,
+    outside_index,
 )
 from solprop.translate.masks import build_masks
 
-__all__ = ["LaunchState", "crystal_launch_state", "launch_budget_refusal"]
+__all__ = [
+    "ExternalAccount",
+    "LaunchState",
+    "crystal_launch_state",
+    "launch_budget_refusal",
+]
 
 _ROOT_ORDER: Final = {"slow": 0, "fast": 1}
 """The root of each root-order label."""
+
+
+class ExternalAccount(NamedTuple):
+    """The energy account of one member launched from outside (SEP 62 section 4.5).
+
+    Attributes
+    ----------
+    before : float
+        The request, measured in the outside medium's vector flux before the face.
+    transmitted : float
+        The crystal's equal-flux energy of the member after the face.
+    reflected : float
+        ``before - transmitted``: zero to rounding under a reflectionless face.
+    scalar_reading : float
+        The same outside field read by SEP 34's per-component measure, ``(eps0 c /
+        2) sum eta |E_perp|^2``: low by ``cos^2(theta)`` for p (SEP 62 Q9).
+    """
+
+    before: float
+    transmitted: float
+    reflected: float
+    scalar_reading: float
 
 
 class LaunchState(NamedTuple):
@@ -181,12 +221,15 @@ class LaunchState(NamedTuple):
     budget : float
         The budget in force: the larger of the stated launch budget and
         :func:`~solprop.pulses.rounding_share` of the grid.
+    external : tuple of ExternalAccount
+        One account per member launched from outside, in member order.
     """
 
     state: Complex[np.ndarray, "n_modes 2 n_omega"]
     removed_share: float
     condition: float
     budget: float
+    external: tuple[ExternalAccount, ...] = ()
 
 
 def crystal_launch_state(
@@ -345,8 +388,24 @@ def crystal_launch_state(
     index = _largest_index(medium, grid)
     state = np.zeros((space.n_columns, 2, grid.n_omega), dtype=np.complex128)
     removed, condition = 0.0, 1.0
+    accounts: list[ExternalAccount] = []
     bins = np.arange(grid.n_omega)
     for member in launch.members:
+        if member.external is not None:
+            amplitudes, share, account = _external(
+                member,
+                grid,
+                space,
+                tables,
+                kept=kept,
+                band=band,
+                box=box,
+                budget=budget,
+            )
+            removed = max(removed, share)
+            accounts.append(account)
+            state += amplitudes
+            continue
         formed = _shape(member, grid, space, index)
         beam = member.beam
         # A spatial beam lies on a FreeGrid: _refuse_grids keeps the plane wave's
@@ -396,7 +455,62 @@ def crystal_launch_state(
             _refuse_edge(amplitudes, cast("SpatialPulse", spatial), free)
         removed = max(removed, share)
         state += _scaled(amplitudes, member, grid, column_weight, _energy_unit(space))
-    return LaunchState(state, removed, condition, budget), tables
+    return LaunchState(state, removed, condition, budget, tuple(accounts)), tables
+
+
+def _external(
+    member: LaunchMember,
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+    tables: BranchTables,
+    *,
+    kept: Bool[np.ndarray, "n_modes n_omega"],
+    band: Bool[np.ndarray, " n_omega"],
+    box: Bool[np.ndarray, " n_modes"],
+    budget: float,
+) -> tuple[Complex[np.ndarray, "n_modes 2 n_omega"], float, ExternalAccount]:
+    """Realise a member launched from outside: build, judge, scale, cross the face.
+
+    The outside field is zeroed where the crystal's mask, the product box or the
+    outside medium cannot carry it, judged against the budget as an inside member
+    is, scaled so that its outside vector-flux energy is the request (Q7: the energy
+    applies before the face), and then carried into the branches by the face.
+    """
+    external = cast("ExternalBeam", member.external)
+    index = outside_index(external.outside, grid)
+    formed = outside_amplitudes(member, grid, space, index)
+    maps = crystal_face_maps(external.outside, tables, grid, space, external.model)
+    keep = kept & maps.propagating
+    column_weight = np.asarray(space.spectral_weights, dtype=np.float64)
+    share = _judged(formed, keep, band, box, grid, column_weight, budget, member)
+    formed = np.where(keep[:, None, :], formed, 0.0)
+    formed = _scaled(formed, member, grid, column_weight, _energy_unit(space))
+    before = float(np.sum(equal_flux_energy(formed, grid, space)))
+    scalar = _scalar_reading(formed, index, grid, space)
+    amplitudes = apply_entrance(maps, formed)
+    transmitted = float(np.sum(equal_flux_energy(amplitudes, grid, space)))
+    account = ExternalAccount(before, transmitted, before - transmitted, scalar)
+    return amplitudes, share, account
+
+
+def _scalar_reading(
+    amplitudes: Complex[np.ndarray, "n_modes 2 n_omega"],
+    index: Float[np.ndarray, " n_omega"],
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+) -> float:
+    """Return SEP 34's per-component reading ``(eps0 c / 2) sum eta |E_perp|^2``.
+
+    With ``E_perp = (b_s s_hat + b_p cos(theta) q_hat) / sqrt(eta)`` it is the
+    equal-flux energy of ``(b_s, cos(theta) b_p)``.
+    """
+    omega = np.asarray(grid.omega, dtype=np.float64)
+    q_x, q_y = crystal_columns(space)
+    k = index * np.where(omega > 0.0, omega, 0.0) / C
+    k_z_squared = k[None, :] ** 2 - q_x[:, None] ** 2 - q_y[:, None] ** 2
+    cosine = np.sqrt(np.maximum(k_z_squared, 0.0)) / np.where(k > 0.0, k, 1.0)
+    weighted = np.stack([amplitudes[:, 0], cosine * amplitudes[:, 1]], axis=1)
+    return float(np.sum(equal_flux_energy(weighted, grid, space)))
 
 
 def _refuse_grids(launch: CrystalLaunch, grid: TimeGrid, space: object) -> None:
@@ -459,6 +573,8 @@ def _refuse_carriers(member: LaunchMember, grid: TimeGrid) -> None:
 
 def _name(member: LaunchMember) -> str:
     """Return a member's name in a message: its label, or the laboratory fields."""
+    if member.external is not None:
+        return "from outside"
     return "of laboratory fields" if member.label is None else f"on {member.label!r}"
 
 
