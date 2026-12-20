@@ -61,7 +61,7 @@ from solprop.coupling.port import (
     occupied_outside,
 )
 from solprop.exceptions import CouplingError
-from solprop.grid import FreeGrid, RadialGrid
+from solprop.grid import FreeGrid, LineGrid, RadialGrid
 
 __all__ = [
     "PASSIVITY_ROUNDING",
@@ -402,13 +402,15 @@ def couple(
     ------
     CouplingError
         If the port does not admit the model, the lattice, orientation or band
-        differ, the pair is not one the model is qualified for, or an admission
+        differ, a line plane is coupled into anything but a line run's identical
+        basis, the pair is not one the model is qualified for, or an admission
         item or the total budget is exceeded.
     """
     if model.kind not in port.models:
         msg = f"this port admits {port.models}, not {model.kind}"
         raise CouplingError(msg)
     _check_common(plane, port)
+    _refuse_line(plane, port, model)
     if model.kind == "same_basis":
         samples, report = _same_basis(plane, port, model)
     elif model.kind == "scalar_paraxial":
@@ -423,6 +425,27 @@ def couple(
         port, samples, plane.reference.minus(port.frame), model.kind, provenance
     )
     return CouplingResult(launch, report)
+
+
+def _refuse_line(plane: FieldPlane, port: InputPort, model: CouplingModel) -> None:
+    """Refuse a line plane into anything but a line run's identical basis.
+
+    A line (:class:`solprop.grid.LineGrid`) is uniform in y and measured in J/m; a
+    guide captures a finite energy in J from it, so its incident energy and
+    efficiency have no common measure. Only an exact copy into a line run's port of
+    the same basis keeps the per-metre measure.
+    """
+    if not isinstance(plane.basis.space, LineGrid):
+        return
+    if model.kind == "same_basis" and isinstance(port.basis.space, LineGrid):
+        return
+    msg = (
+        "a line plane (LineGrid, uniform in y, energy in J/m) couples only into a "
+        "line run of the same basis: a guide's port captures a finite energy in J "
+        "from a beam unbounded in y, so the incident energy and the efficiency have "
+        "no common measure. Build the beam on a Cartesian FreeGrid instead"
+    )
+    raise CouplingError(msg)
 
 
 def _check_common(plane: FieldPlane, port: InputPort) -> None:

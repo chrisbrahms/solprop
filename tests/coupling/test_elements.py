@@ -442,8 +442,8 @@ def test_cartesian_masks_and_alignment_refusals(beam: BeamFactory):
 def test_state_validation(grid: EnvelopeGrid, air: SpatialMedium, beam: BeamFactory):
     space = RadialGrid(1e-3, 16)
     zero = np.zeros((16, 1, grid.n_omega), complex)
-    with pytest.raises(CouplingError, match="line grid"):
-        SpatialState(grid, LineGrid(1e-3, 16), zero, air)
+    # A line is a field plane per metre of y (SEP 62 line-grid transport).
+    assert SpatialState(grid, LineGrid(1e-3, 16), zero, air).space.n_y == 1
     with pytest.raises(CouplingError, match="shape"):
         SpatialState(grid, space, np.zeros((15, 1, grid.n_omega), complex), air)
     outside = zero.copy()
