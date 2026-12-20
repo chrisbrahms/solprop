@@ -628,6 +628,7 @@ MODULES = {
                 "envelopes",
                 "transport",
                 "elements",
+                "plate",
             ),
         ),
         Module(
@@ -703,6 +704,8 @@ MODULES = {
                 "frame",
                 "poynting",
                 "launch",
+                "face",
+                "plate",
             ),
         ),
     ),
@@ -747,6 +750,8 @@ MODULES = {
                 "crystal_assembly",
                 "crystal_launch",
                 "crystal_envelope",
+                "crystal_face",
+                "crystal_external",
                 "stage",
                 "linop",
                 "expansion",
@@ -937,6 +942,7 @@ MODULES = {
                 "plane_file",
                 "scans",
                 "crystal",
+                "crystal_exit",
             ),
         ),
         Module(
