@@ -32,6 +32,7 @@ from solprop.coupling.elements import (
     TransmissionMask,
 )
 from solprop.coupling.models import CouplingModel
+from solprop.coupling.plate import LinearPlate
 from solprop.driver import Simulation, SimulationSettings
 from solprop.exceptions import CouplingError
 from solprop.grid import EnvelopeGrid, FreeGrid, LineGrid
@@ -106,6 +107,10 @@ ELEMENTS = {
     "mirror, s along y": lambda air: Mirror(0.9, -0.9, (0, 0, 1), (1, 0, 0), (0, 1, 0)),
     "mirror, s along x": lambda air: Mirror(0.9, -0.9, (0, 0, 1), (0, 1, 0), (1, 0, 0)),
     "interface": lambda air: PlanarInterface(air, GLASS),
+    # Tilted about y, its normal in the x-z plane: k_y stays zero.
+    "plate tilted about y": lambda air: LinearPlate(
+        GLASS, 1e-3, air, "fresnel", tilt=("y", 0.2), displacement="origin"
+    ),
     "spectral transfer": lambda air: SpectralTransfer(
         TaylorPhase((0.0, 0.0, 200e-30), 800e-9)
     ),
@@ -202,6 +207,10 @@ def test_transport_carries_a_line_field_plane_in_joules_per_metre(grid, air):
     [
         (Alignment(tilt=(0.0, 1e-3), model_error=BUDGET), "out of its x-z plane"),
         (TransmissionMask(np.ones(N_X), model_error=BUDGET), "line plane"),
+        (
+            LinearPlate(GLASS, 1e-3, SpatialMedium(), "fresnel", tilt=("x", 0.2)),
+            "tilted about y only",
+        ),
         (Aperture(0.5e-3, model_error=BUDGET), "not a circle"),
         (Aperture(0.0, model_error=BUDGET, shape="half_plane_y_ge"), "half_plane_y"),
         (

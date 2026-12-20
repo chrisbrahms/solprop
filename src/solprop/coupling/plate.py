@@ -7,8 +7,10 @@ r"""A linear plate as a ``transport`` element (SEP 62 section 4.7).
 :class:`LinearPlate` applies the per-plane-wave Jones matrix of
 :func:`solprop.crystal.plate.plate_transfer` to a Cartesian plane, column by column
 and bin by bin, and on a radial plane the azimuthal approximation of SEP 62 section
-4.7 for an untilted plate. The physical ``kappa`` of a stored column is
-``-k^(s)``; ``J`` is applied to the internal spectrum as its elementwise conjugate.
+4.7 for an untilted plate. A line plane (:class:`solprop.grid.LineGrid`, k_y = 0)
+takes the Cartesian path with a tilt about y only. The physical ``kappa`` of a stored
+column is ``-k^(s)``; ``J`` is applied to the internal spectrum as its elementwise
+conjugate.
 
 **The plate is thin in the plane's path.** ``J`` compares the field with the plate to
 the field without it, at the same downstream position: the plate replaces the
@@ -57,7 +59,7 @@ from solprop.crystal.plate import (
     tilt_rotation,
 )
 from solprop.exceptions import CouplingError, SolpropWarning
-from solprop.grid import FreeGrid, RadialGrid
+from solprop.grid import FreeGrid, LineGrid, RadialGrid
 from solprop.spatial import SpatialMedium
 
 __all__ = ["LinearPlate", "RadialPlateWarning"]
@@ -173,6 +175,18 @@ class LinearPlate:
                 "displacement alone moves the beam off the axis"
             )
             raise CouplingError(msg)
+        if (
+            isinstance(state.space, LineGrid)
+            and self.tilt is not None
+            and self.tilt[1] != 0.0
+            and _axis(self.tilt[0])[0] != 0.0
+        ):
+            msg = (
+                "a line plane (LineGrid) takes a plate tilted about y only (its normal "
+                "in the x-z plane): a tilt about any other axis displaces the beam in "
+                "y, which a line uniform in y cannot hold; use a Cartesian FreeGrid"
+            )
+            raise CouplingError(msg)
 
     def _transfer(  # noqa: PLR0917 - the solve's full statement
         self,
@@ -283,8 +297,9 @@ class LinearPlate:
         Raises
         ------
         CouplingError
-            If the plate is invalid, not in the plane's medium, or tilted on a
-            radial plane, or its central column does not propagate.
+            If the plate is invalid, not in the plane's medium, tilted on a
+            radial plane or about any axis but y on a line plane, or its central
+            column does not propagate.
         """
         self._validate(state)
         grid = state.grid
@@ -293,6 +308,8 @@ class LinearPlate:
         rotation = self._rotation()
         central = self._central(float(grid.omega0), rotation)
         phi, tau, shift_x, shift_y = self._affine(central, float(grid.omega0))
+        if isinstance(state.space, LineGrid):
+            shift_y = 0.0  # a line has no y origin: a crystal's y walk-off is moot
         n_a = np.real(self.outside.index(omega))
         weights = _sample_weights(state)
         spectrum = state.spectrum
