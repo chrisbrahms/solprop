@@ -61,8 +61,10 @@ from solprop.constants import EPS0, C
 from solprop.crystal.branches import FLUX_FORM
 from solprop.crystal.poynting import magnetic_map
 from solprop.exceptions import CrystalError
+from solprop.spatial import SpatialMedium
 
 __all__ = [
+    "Face",
     "FaceMaps",
     "FaceModel",
     "branch_vectors",
@@ -77,6 +79,45 @@ type FaceModel = Literal["reflectionless", "fresnel"]
 """The model of a face: flux-preserving without reflection, or Fresnel's."""
 
 _MODELS: tuple[str, ...] = get_args(FaceModel.__value__)
+
+
+@dataclass(frozen=True)
+class Face:
+    """A plane face: the homogeneous lossless medium outside it, and its model.
+
+    The record a crystal run's exit (and a launch from a field plane) is applied
+    with (SEP 62 section 5.1). The outside medium is checked lossless where it is
+    evaluated, on the run's bins.
+
+    Attributes
+    ----------
+    outside : SpatialMedium
+        The isotropic medium on the far side of the face.
+    model : str
+        "reflectionless" or "fresnel".
+
+    Raises
+    ------
+    CrystalError
+        For an unknown model.
+
+    Examples
+    --------
+    >>> from solprop.crystal.face import Face
+    >>> from solprop.spatial import SpatialMedium
+    >>> Face(SpatialMedium(material=1.0 + 0j), "reflectionless").model
+    'reflectionless'
+    """
+
+    outside: SpatialMedium
+    model: FaceModel
+
+    def __post_init__(self) -> None:
+        """Refuse a model that is not one."""
+        if self.model not in _MODELS:
+            msg = f"model must be one of {_MODELS!r}, got {self.model!r}"
+            raise CrystalError(msg)
+
 
 _ADMITTANCE = EPS0 * C
 """``Y = eps0 c`` in S: ``H = n Y k_hat x E`` in a medium of index ``n``."""

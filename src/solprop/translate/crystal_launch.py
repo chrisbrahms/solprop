@@ -127,6 +127,7 @@ from jaxtyping import Bool, Complex, Float, Int
 
 from solprop import fourier
 from solprop.constants import EPS0, C
+from solprop.coupling.plane import PlaneBasis, PlaneReference, lattice_identity
 from solprop.crystal.frame import CrystalFrame, frame_group_delay
 from solprop.crystal.labels import BranchLabel, label_rule, root_of_label
 from solprop.crystal.launch import (
@@ -134,6 +135,7 @@ from solprop.crystal.launch import (
     ExternalBeam,
     LaunchLabel,
     LaunchMember,
+    PlaneLaunch,
 )
 from solprop.crystal.medium import CrystalMedium, CrystalOrientation
 from solprop.crystal.thresholds import CrystalThresholds
@@ -166,6 +168,7 @@ from solprop.translate.crystal_face import (
     crystal_face_maps,
     equal_flux_energy,
     outside_index,
+    transverse_to_sp,
 )
 from solprop.translate.masks import build_masks
 
@@ -222,7 +225,12 @@ class LaunchState(NamedTuple):
         The budget in force: the larger of the stated launch budget and
         :func:`~solprop.pulses.rounding_share` of the grid.
     external : tuple of ExternalAccount
-        One account per member launched from outside, in member order.
+        One account per member launched from outside or from a plane, in member
+        order.
+    origin : PlaneReference or None
+        The reference of the run's time origin: the first plane member's, to which
+        every later plane member is re-referenced (SEP 62 Q2); None without a plane
+        member (the run's own origin, zero).
     """
 
     state: Complex[np.ndarray, "n_modes 2 n_omega"]
@@ -230,6 +238,7 @@ class LaunchState(NamedTuple):
     condition: float
     budget: float
     external: tuple[ExternalAccount, ...] = ()
+    origin: PlaneReference | None = None
 
 
 def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
@@ -389,8 +398,27 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
     state = np.zeros((space.n_columns, 2, grid.n_omega), dtype=np.complex128)
     removed, condition = 0.0, 1.0
     accounts: list[ExternalAccount] = []
+    origin: PlaneReference | None = None
     bins = np.arange(grid.n_omega)
     for member in launch.members:
+        if member.plane is not None:
+            launched = member.plane.plane
+            origin = launched.reference if origin is None else origin
+            amplitudes, share, account = _from_plane(
+                member,
+                grid,
+                space,
+                tables,
+                kept=kept,
+                band=band,
+                box=box,
+                budget=budget,
+                origin=origin,
+            )
+            removed = max(removed, share)
+            accounts.append(account)
+            state += amplitudes
+            continue
         if member.external is not None:
             amplitudes, share, account = _external(
                 member,
@@ -407,7 +435,7 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
             state += amplitudes
             continue
         formed = _shape(member, grid, space, index)
-        beam = member.beam
+        beam = _beam(member)
         # A spatial beam lies on a FreeGrid: _refuse_grids keeps the plane wave's
         # beams temporal.
         free = cast("FreeGrid", space)
@@ -455,7 +483,10 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
             _refuse_edge(amplitudes, cast("SpatialPulse", spatial), free)
         removed = max(removed, share)
         state += _scaled(amplitudes, member, grid, column_weight, _energy_unit(space))
-    return LaunchState(state, removed, condition, budget, tuple(accounts)), tables
+    return (
+        LaunchState(state, removed, condition, budget, tuple(accounts), origin),
+        tables,
+    )
 
 
 def _external(
@@ -493,6 +524,90 @@ def _external(
     return amplitudes, share, account
 
 
+def _refuse_plane(
+    member: LaunchMember, grid: TimeGrid, space: PlaneWaveGrid | FreeGrid
+) -> None:
+    """Refuse a plane on another lattice or transverse grid, or with no polarisation.
+
+    A plane on another grid is moved first with the remapping tools, or refused
+    here: the launch is used as given, and nothing resamples it.
+    """
+    launched = cast("PlaneLaunch", member.plane).plane
+    if isinstance(space, PlaneWaveGrid):
+        msg = (
+            "a field plane is launched on a line or Cartesian grid; the plane wave "
+            "has no transverse axis to take it"
+        )
+        raise TranslationError(msg)
+    if lattice_identity(launched.grid) != lattice_identity(grid):
+        msg = (
+            "the field plane's temporal lattice is not the run's: launch it on the "
+            "grid it was saved on, or move it there first"
+        )
+        raise TranslationError(msg)
+    if launched.basis.identity != PlaneBasis.of_space(space).identity:
+        msg = (
+            f"the field plane's transverse grid is not the run's {space!r}: a plane "
+            "is used as given, so resample it onto the run's grid first or build "
+            "the run on the plane's grid"
+        )
+        raise TranslationError(msg)
+    if launched.samples.shape[1] != 2:
+        msg = (
+            "the field plane holds one polarisation component; a crystal launch "
+            "needs both transverse components (E_x, E_y)"
+        )
+        raise TranslationError(msg)
+
+
+def _from_plane(
+    member: LaunchMember,
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+    tables: BranchTables,
+    *,
+    kept: Bool[np.ndarray, "n_modes n_omega"],
+    band: Bool[np.ndarray, " n_omega"],
+    box: Bool[np.ndarray, " n_modes"],
+    budget: float,
+    origin: PlaneReference,
+) -> tuple[Complex[np.ndarray, "n_modes 2 n_omega"], float, ExternalAccount]:
+    """Realise a member launched from a field plane: used as given, never rescaled.
+
+    The plane's samples are re-referenced to `origin` (the identity for the first
+    plane member), read as equal-flux s/p in the plane's medium, zeroed where the
+    crystal's mask, the product box or the medium cannot carry them (the share
+    judged against the budget, as for every member), and carried through the face.
+    """
+    _refuse_plane(member, grid, space)
+    launched = cast("PlaneLaunch", member.plane)
+    plane = launched.plane
+    outside = cast("SpatialMedium", plane.medium)
+    omega = np.asarray(grid.omega, dtype=np.float64)
+    shift = plane.reference.minus(origin).factor(omega)
+    field = fourier.spectrum_to_internal(
+        np.asarray(plane.samples) * shift[None, None, :], kind=grid.kind
+    )
+    index = outside_index(outside, grid)
+    maps = crystal_face_maps(outside, tables, grid, space, launched.model)
+    # The product box too, as SEP 8's seam refuses a launch outside it. A run's
+    # state fills columns beyond the box as it propagates (the box bounds what a
+    # launch puts in, not what a run holds), so a plane from another run is cut
+    # here, the share judged against the budget: a split run then departs from one
+    # run by that share (SEP 62 V11).
+    keep = kept & maps.propagating
+    column_weight = np.asarray(space.spectral_weights, dtype=np.float64)
+    share = _judged(field, keep, band, box, grid, column_weight, budget, member)
+    formed, _ = transverse_to_sp(field, index, grid, space)
+    formed = np.where(keep[:, None, :], formed, 0.0)
+    before = float(np.sum(equal_flux_energy(formed, grid, space)))
+    scalar = _scalar_reading(formed, index, grid, space)
+    amplitudes = apply_entrance(maps, formed)
+    transmitted = float(np.sum(equal_flux_energy(amplitudes, grid, space)))
+    account = ExternalAccount(before, transmitted, before - transmitted, scalar)
+    return amplitudes, share, account
+
+
 def _scalar_reading(
     amplitudes: Complex[np.ndarray, "n_modes 2 n_omega"],
     index: Float[np.ndarray, " n_omega"],
@@ -517,6 +632,8 @@ def _refuse_grids(launch: CrystalLaunch, grid: TimeGrid, space: object) -> None:
     """Refuse a beam unsuited to the space, or a carrier off the grid's axis."""
     plane_wave = isinstance(space, PlaneWaveGrid)
     for member in launch.members:
+        if member.plane is not None:
+            continue  # checked against the grids where it is realised
         spatial = isinstance(member.beam, SpatialPulse)
         if plane_wave and spatial:
             msg = (
@@ -548,6 +665,11 @@ def _carriers(beam: SpatialPulse | Pulse) -> list[float]:
     return []
 
 
+def _beam(member: LaunchMember) -> SpatialPulse | Pulse:
+    """Return a member's beam: every member but one from a plane holds one."""
+    return cast("SpatialPulse | Pulse", member.beam)
+
+
 def _refuse_carriers(member: LaunchMember, grid: TimeGrid) -> None:
     """Refuse a member whose carrier lies beyond the grid's frequency axis.
 
@@ -557,7 +679,7 @@ def _refuse_carriers(member: LaunchMember, grid: TimeGrid) -> None:
     """
     omega = np.asarray(grid.omega)
     lowest, highest = float(np.min(omega)), float(np.max(omega))
-    for wavelength in _carriers(member.beam):
+    for wavelength in _carriers(_beam(member)):
         carrier = 2.0 * math.pi * C / wavelength
         if not lowest <= carrier <= highest:
             msg = (
@@ -573,6 +695,8 @@ def _refuse_carriers(member: LaunchMember, grid: TimeGrid) -> None:
 
 def _name(member: LaunchMember) -> str:
     """Return a member's name in a message: its label, or the laboratory fields."""
+    if member.plane is not None:
+        return "from a field plane"
     if member.external is not None:
         return "from outside"
     return "of laboratory fields" if member.label is None else f"on {member.label!r}"
@@ -602,7 +726,7 @@ def _shape(
     One component for a labelled member, the laboratory ``x`` and ``y`` for a
     laboratory-field member.
     """
-    beam = member.beam
+    beam = _beam(member)
     if isinstance(beam, SpatialPulse):
         # A FreeGrid here: _refuse_grids keeps the plane wave's beams temporal.
         assert isinstance(space, FreeGrid)
@@ -993,7 +1117,7 @@ def _scaled(
 
     `unit` is the unit of the run's energies, for the refusal's text.
     """
-    beam = member.beam
+    beam = _beam(member)
     temporal = (beam.temporal if isinstance(beam, SpatialPulse) else beam).build(grid)
     target = float(fourier.energy_omega(temporal[0, 0], grid.dt, kind=grid.kind))
     weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)

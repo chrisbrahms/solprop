@@ -63,11 +63,14 @@ wavelength; any other launch states its frame.
 import cmath
 import math
 import numbers
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import Literal, cast, get_args
 
+import numpy as np
+
 from solprop._display import Displayed, line
+from solprop.coupling.plane import FieldPlane, _quantised
 from solprop.crystal.face import FaceModel
 from solprop.crystal.labels import BranchLabel
 from solprop.exceptions import CrystalError
@@ -87,6 +90,7 @@ __all__ = [
     "ExternalBeam",
     "LaunchLabel",
     "LaunchMember",
+    "PlaneLaunch",
     "TiltModel",
     "member_text",
 ]
@@ -182,6 +186,89 @@ class ExternalBeam:
 
 
 @dataclass(frozen=True, eq=False)
+class PlaneLaunch:
+    """A field plane launched as given through the entrance face (SEP 62 5.3, 4.8).
+
+    Build it with :meth:`CrystalLaunch.plane`, which forms the recorded parts. The
+    plane is held for the realisation and left out of the run's record: what the
+    record (and so the configuration hash) holds is the face, the plane's
+    provenance and reference, and a digest of its samples rounded as
+    :func:`~solprop.coupling.plane.basis_identity` rounds its tables (SEP 62
+    section 6.6, option A).
+
+    Attributes
+    ----------
+    plane : FieldPlane
+        A Cartesian (or line) plane in the outside medium, optics convention.
+    model : str
+        The entrance face: "reflectionless" or "fresnel".
+    outside : SpatialMedium
+        The face's outside medium: the plane's own medium.
+    source : collections.abc.Mapping
+        The plane's provenance record.
+    reference : collections.abc.Mapping
+        The plane's reference record: the receiving run's time origin.
+    digest : str
+        SHA-256 of the samples' real and imaginary parts rounded to 40 bits.
+    """
+
+    plane: FieldPlane = field(metadata={"record": False}, repr=False)
+    model: FaceModel
+    outside: SpatialMedium
+    source: Mapping[str, object]
+    reference: Mapping[str, object]
+    digest: str
+
+    @classmethod
+    def of(cls, plane: FieldPlane, model: FaceModel) -> "PlaneLaunch":
+        """Return the launch of `plane` through a face of `model`, its record formed.
+
+        Parameters
+        ----------
+        plane : FieldPlane
+            The plane.
+        model : str
+            "reflectionless" or "fresnel".
+
+        Returns
+        -------
+        PlaneLaunch
+            The launch.
+
+        Raises
+        ------
+        CrystalError
+            If `plane` is not a Cartesian plane with a medium, or `model` is not
+            one.
+        """
+        if not isinstance(plane, FieldPlane) or plane.kind != "cartesian":
+            msg = (
+                "a crystal launches a Cartesian (or line) field plane through its "
+                f"entrance face, got {plane!r}"
+            )
+            raise CrystalError(msg)
+        if plane.medium is None:
+            msg = (
+                "the plane's medium is the entrance face's outside medium, and this "
+                "plane carries none"
+            )
+            raise CrystalError(msg)
+        if model not in {"reflectionless", "fresnel"}:
+            msg = f"model must be 'reflectionless' or 'fresnel', got {model!r}"
+            raise CrystalError(msg)
+        samples = np.asarray(plane.samples, dtype=np.complex128)
+        digest = _quantised(np.stack([np.real(samples), np.imag(samples)]))
+        return cls(
+            plane,
+            model,
+            plane.medium,
+            plane.provenance.record(),
+            plane.reference.record(),
+            f"{samples.shape}:{digest}",
+        )
+
+
+@dataclass(frozen=True, eq=False)
 class LaunchMember:
     """One beam of a :class:`CrystalLaunch`, on a branch or as laboratory fields.
 
@@ -205,6 +292,9 @@ class LaunchMember:
     external : ExternalBeam or None
         For a member launched from outside through the entrance face, how it
         crosses; its label and jones are then None. None for an inside member.
+    plane : PlaneLaunch or None
+        For a member launched from a field plane, used as given; its beam, label,
+        jones and external are then None.
 
     Raises
     ------
@@ -221,14 +311,26 @@ class LaunchMember:
     'ordinary'
     """
 
-    beam: SpatialPulse | Pulse
+    beam: SpatialPulse | Pulse | None
     label: LaunchLabel | None
     jones: tuple[complex, complex] | None = None
     external: ExternalBeam | None = None
+    plane: PlaneLaunch | None = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self) -> None:  # noqa: PLR0912 - prototype: one more kind
         """Refuse a beam, label or polarisation the launch cannot carry."""
         beam = self.beam
+        if self.plane is not None or beam is None:
+            if not isinstance(self.plane, PlaneLaunch) or any(
+                part is not None
+                for part in (beam, self.label, self.jones, self.external)
+            ):
+                msg = (
+                    "a member launched from a field plane holds a PlaneLaunch and no "
+                    "beam, label, jones or external; any other member holds a beam"
+                )
+                raise CrystalError(msg)
+            return
         if isinstance(beam, SpatialPulseSum):
             msg = (
                 "a launch member is one beam, got a SpatialPulseSum: give each beam as "
@@ -631,6 +733,34 @@ class CrystalLaunch(Displayed):
         )
         return cls((LaunchMember(beam, None, None, crossing),))
 
+    @classmethod
+    def plane(cls, plane: FieldPlane, *, model: FaceModel) -> "CrystalLaunch":
+        """Return a launch of a field plane, used as given, through the entrance face.
+
+        The plane is a Cartesian or line plane in the outside medium (its own
+        medium), on the run's temporal lattice and transverse grid; it is carried
+        through a face of `model` and never rescaled (SEP 62 section 5.3). The
+        receiving run takes the plane's reference as its time origin (Q2).
+
+        Parameters
+        ----------
+        plane : FieldPlane
+            The plane, for example a crystal run's exit plane.
+        model : str
+            "reflectionless" or "fresnel".
+
+        Returns
+        -------
+        CrystalLaunch
+            The launch of one plane member.
+
+        Raises
+        ------
+        CrystalError
+            As :meth:`PlaneLaunch.of`.
+        """
+        return cls((LaunchMember(None, None, plane=PlaneLaunch.of(plane, model)),))
+
     def __add__(self, other: "CrystalLaunch") -> "CrystalLaunch":
         """Return the launch of both launches' members, this one's first.
 
@@ -679,7 +809,9 @@ class CrystalLaunch(Displayed):
 
 
 def _member_name(member: LaunchMember) -> str:
-    """Return a member's short name: its label, "fields" or "external"."""
+    """Return a member's short name: its label, "fields", "external" or "plane"."""
+    if member.plane is not None:
+        return "plane"
     if member.external is not None:
         return "external"
     return "fields" if member.label is None else member.label
@@ -698,6 +830,13 @@ def member_text(member: LaunchMember) -> str:
     str
         Its branch, laboratory fields or outside crossing, then its beam.
     """
+    if member.plane is not None:
+        launched = member.plane
+        return (
+            f"field plane {launched.plane!r} through a {launched.model} face from "
+            f"{launched.plane.medium!r}, as given; source {launched.source['source']}"
+            f", samples {launched.digest}"
+        )
     if member.external is not None:
         crossing = member.external
         return (

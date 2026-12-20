@@ -42,6 +42,7 @@ from solprop.coupling import (
     ScalarModeBasis,
     reference_at,
 )
+from solprop.crystal.face import Face
 from solprop.exceptions import CouplingError, OutputError, ProcessingError
 from solprop.grid import FreeGrid, LineGrid, RadialGrid, TimeGrid
 from solprop.modes.guide import ModalGuide
@@ -462,6 +463,7 @@ def field_plane(
     *,
     z: float | None = None,
     source: object | None = None,
+    exit: Face | None = None,
 ) -> FieldPlane:
     """Read one saved plane of a run as a :class:`~solprop.coupling.plane.FieldPlane`.
 
@@ -498,6 +500,10 @@ def field_plane(
         basis and scalar profiles (:class:`~solprop.coupling.models.ScalarModeBasis`,
         for a capillary's HE1m or a step-index fibre's HE1m modes), checked by
         configuration hash. Not needed otherwise.
+    exit : solprop.crystal.face.Face or None, optional
+        On a crystal file, required: the exit face through which the plane is read
+        into the outside medium (:func:`~solprop.processing.crystal_exit.crystal_exit`,
+        SEP 62 section 4.6). Refused on any other file.
 
     Returns
     -------
@@ -528,8 +534,16 @@ def field_plane(
     >>> plane.basis.identity is None  # a run from a script, read without its source
     True
     """
-    refuse_crystal(output, "field_plane")
     metadata = output.metadata
+    if metadata is not None and metadata.crystal is not None and exit is not None:
+        # Function level: the exit module reads this module's selection helpers.
+        from solprop.processing.crystal_exit import crystal_exit  # noqa: PLC0415
+
+        return crystal_exit(output, exit, plane, z=z)[0]
+    if exit is not None:
+        msg = "exit= is a crystal run's exit face; this run is not a crystal run"
+        raise ProcessingError(msg)
+    refuse_crystal(output, "field_plane")
     if metadata is None:
         msg = "field_plane needs an opened output holding its run record"
         raise ProcessingError(msg)

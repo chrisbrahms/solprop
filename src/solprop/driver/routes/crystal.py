@@ -2935,6 +2935,7 @@ def from_crystal(  # noqa: PLR0917 - called positionally, as the constructor is
         configuration={
             "energy_unit": _ENERGY_UNITS[kind],
             "launch_budget": state.budget,
+            **_plane_origin(launch, state),
         },
         crystal=spec,
     )
@@ -2946,6 +2947,26 @@ def from_crystal(  # noqa: PLR0917 - called positionally, as the constructor is
         _construction_summary(spec, grid),
     )
     return simulation
+
+
+def _plane_origin(launch: CrystalLaunch, state: LaunchState) -> dict[str, object]:
+    """Return the coupling entry of a run launched from a field plane, or nothing.
+
+    The run's planes are referenced to the first plane member's reference (SEP 62
+    Q2), recorded as a coupled run records its origin, with the plane's provenance
+    as the parent, so that the receiving run's planes carry the sender's delay and
+    lineage.
+    """
+    if state.origin is None:
+        return {}
+    first = next(member.plane for member in launch.members if member.plane)
+    return {
+        "coupling": {
+            "model": f"crystal entrance ({first.model})",
+            "origin": state.origin.record(),
+            "source": {"plane": dict(first.source), "digest": first.digest},
+        }
+    }
 
 
 def crystal_translation(
