@@ -17,7 +17,7 @@ For one plane wave ``(omega, kappa)`` of the beam frame, ``k = (kappa, k_z^a)`` 
 ``K = R^T k``; ``Q = (K_x, K_y)`` is conserved at both faces and ``K_z^a = K_z`` is the
 outside medium's axial wavenumber along ``n_hat``. Then (SEP 62 section 4.7)
 
-    J = P^-1 T_out diag(exp(i (K_zj - K_z^a) d)) T_in P ,
+    J = P^-1 T_out diag(exp(i K_zj d)) T_in P ,
 
 with ``T_in``, ``T_out`` the face maps of :func:`~solprop.crystal.face.face_maps` and
 ``P`` the map from the beam-frame transverse field ``(E_x, E_y)`` of the plane wave,
@@ -25,14 +25,22 @@ through its full vector ``E_z = -(kappa . E_perp) / k_z^a``, to its s/p field
 amplitudes relative to ``n_hat``. The equal-flux factors of the two faces cancel,
 because the two outside media are the same; ``P`` acts on field amplitudes.
 
+**What J relates (face to face, no air).** The input is the beam-frame plane through
+the point where the beam's axis meets the entrance face (the origin); the output is
+the beam-frame plane through the exit-face point ``d n_hat``, with its transverse
+origin at that point. On both planes the field is the outside field extended by its
+plane waves (exact for an infinite slab between equal media, also where the plane
+cuts the glass). ``J`` holds no air: the output plane is ``d n_hat_z`` downstream of
+the input and laterally offset by ``d n_hat_perp``. Untilted, ``J`` is the plate's
+full propagation over ``d``. In window coordinates of the input plane (transverse
+origin on the input axis), the output field is ``J exp(-i kappa . n_hat_perp d)``,
+which equals the excess over air ``J exp(-i K_z^a d)`` followed by free space over
+``d n_hat_z`` (:mod:`solprop.coupling.plate`).
+
 **Conventions.** Everything is in the optics convention, ``exp(i (k . r - omega t))``,
 with ``kappa`` the physical transverse wavevector. On stored arrays (kernel
 convention, ``k^(s) = -kappa``) the caller evaluates ``J`` at ``kappa = -k^(s)`` and
 applies its elementwise complex conjugate (:mod:`solprop.coupling.plate`).
-
-The phase written is ``(K_zj - K_z^a) d``, the plate's excess over the outside
-medium it replaces: a plane downstream of the plate carries ``J`` times the field it
-would carry without it, at the same position.
 """
 
 import math
@@ -114,8 +122,9 @@ class PlateTransfer:
         ``J`` in the optics convention, acting on the beam-frame ``(E_x, E_y)``,
         shape (..., 2, 2); zero where `live` is False.
     phase : numpy.ndarray
-        ``(K_zj - K_z^a) d`` per branch, rad, shape (..., 2); branch 0 is the slow
-        one (larger ``K_zj``). Zero where `live` is False.
+        ``K_zj d`` per branch, rad, shape (..., 2): the full phase through the
+        plate, face to face; branch 0 is the slow one (larger ``K_zj``). Zero where
+        `live` is False.
     forward : numpy.ndarray
         ``P``, beam-frame ``(E_x, E_y)`` to plate (s, p) field amplitudes, shape
         (..., 2, 2), real.
@@ -154,7 +163,11 @@ def plate_transfer(
     separation_margin: float = 1e-3,
     cutoff_fraction: float = 0.05,
 ) -> PlateTransfer:
-    """Return a plate's Jones matrix per sample (module docstring).
+    """Return a plate's face-to-face Jones matrix per sample (module docstring).
+
+    The phase is the full ``K_zj d`` through the plate, with no outside medium
+    subtracted: the output plane is the beam-frame plane through the exit-face point
+    ``d n_hat``, its transverse origin at that point.
 
     Parameters
     ----------
@@ -232,7 +245,7 @@ def plate_transfer(
         size = np.linalg.norm(transverse, axis=-2, keepdims=True)
         axes = np.where(size > 0.0, transverse / np.where(size > 0, size, 1.0), 0.0)
     maps = face_maps(outside, inside, live, model)
-    phase = np.where(live[..., None], (roots - k_z_plate[..., None]) * thickness, 0.0)
+    phase = np.where(live[..., None], roots * thickness, 0.0)
     middle = maps.exit @ (np.exp(1j * phase)[..., :, None] * maps.entrance)
     # P: beam (E_x, E_y) -> full E (beam) -> plate frame -> plate (s, p).
     s_hat, q_hat = sp_frame(q_x, q_y)

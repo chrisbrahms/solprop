@@ -11,6 +11,7 @@ same energy per metre of y (the Cartesian energy over the window's y width), to
 rounding.
 """
 
+import dataclasses
 import math
 
 import numpy as np
@@ -135,6 +136,9 @@ def test_an_element_on_a_line_is_the_cartesian_element_per_metre_of_y(beam, air,
             return np.exp(-1j * np.outer(x**2, omega / C) / (2 * 5.0))
 
         flat_element = TransmissionMask(cylinder, model_error=BUDGET, phase_only=True)
+    elif isinstance(element, LinearPlate):
+        # The flat copy is uniform in y and fills its y edge band by construction.
+        flat_element = dataclasses.replace(element, edge_tolerance=0.2)
     else:
         flat_element = element
     _assert_same(element.apply(line), flat_element.apply(flat))

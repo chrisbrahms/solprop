@@ -8,10 +8,10 @@ A Cartesian beam polarised at 45 deg enters a uniaxial crystal (constant indices
 optic axis at 45 deg in the x-z plane: the e branch walks off) through a reflectionless
 face, runs on SEP 8's route, and leaves through a reflectionless exit. The same outside
 field goes through :class:`~solprop.coupling.LinearPlate` of the same medium and
-thickness. The plate is thin in the plane's path: it compares with the outside medium
-it replaces, so the crystal's exit field is the plate's output carried a further ``L``
-through air. The two route conventions (the crystal's frame, the plate's reference)
-differ by an affine spectral phase, which is fitted and removed.
+thickness. The plate is face to face with no air in it, as the crystal run is: its
+output is compared with the crystal's exit field directly. The two route conventions
+(the crystal's frame, the plate's reference) differ by an affine spectral phase,
+which is fitted and removed.
 """
 
 import math
@@ -22,7 +22,6 @@ import pytest
 
 from builders import uniaxial_medium
 from crystal_route_cases import THRESHOLDS
-from solprop.constants import C
 from solprop.coupling.elements import SpatialState, _band
 from solprop.coupling.plate import LinearPlate
 from solprop.crystal import CrystalFrame, CrystalLaunch, CrystalOrientation
@@ -116,14 +115,7 @@ def test_plate_equals_a_crystal_run_through_reflectionless_faces():
     before = np.where(_band(grid)[None, None, :], before, 0.0)
     plate = LinearPlate(medium, length, AIR, "reflectionless", orientation=orientation)
     after = plate.apply(SpatialState(grid, space, before, AIR)).state.spectrum
-    # The air the plate replaced: exp(+i k_z L) in the optics convention, conjugated.
     omega = np.asarray(grid.omega)
-    q_x = 0.0 - np.tile(space.k_x, space.n_y)
-    q_y = 0.0 - np.repeat(space.k_y, space.n_x)
-    k_z = np.sqrt(
-        np.maximum((omega / C) ** 2 - q_x[:, None] ** 2 - q_y[:, None] ** 2, 0)
-    )
-    after = after * np.exp(-1j * k_z * length)[:, None, :]
 
     # Fit the affine phase (and the launch's energy scale) between the conventions.
     weight = np.sum(np.abs(crystal) ** 2, axis=(0, 1))
@@ -143,5 +135,5 @@ def test_plate_equals_a_crystal_run_through_reflectionless_faces():
         np.sum(np.abs(after - model[None, None, :] * crystal) ** 2)
         / np.sum(np.abs(after) ** 2)
     )
-    # Measured 4.2e-9: the route's step tolerance is 1e-8.
+    # Measured 4.18e-9 (no air leg added): the route's step tolerance is 1e-8.
     assert error < 1e-7

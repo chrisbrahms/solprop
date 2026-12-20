@@ -4,13 +4,16 @@
 
 """The linear plate against closed forms (SEP 62 section 4.7: V8, V9, V22, V23, V24).
 
-Everything is in the optics convention with the physical ``kappa``; on stored arrays
+The plate is face to face with no air in it: ``J`` carries the full phase ``K_zj d``
+and the output plane lies ``d cos(alpha)`` downstream of the input. Everything is in
+the optics convention with the physical ``kappa``; on stored arrays
 the column ``c`` holds ``kappa = -k^(s)``. Calcite and crystalline quartz have no index
 model in optmat: the Sellmeier fits below are illustrative (G. Ghosh, Opt. Commun.
 163, 95 (1999), transcribed from memory, not checked against the paper) and serve
 only as plausible dispersion for the tests. MgF2 is optmat's Dodge (1984) model.
 """
 
+import dataclasses
 import math
 
 import numpy as np
@@ -20,6 +23,7 @@ from scipy.interpolate import CubicSpline
 from solprop.constants import C
 from solprop.coupling import (
     FieldPlane,
+    FreeSpace,
     LinearPlate,
     PlaneGeometry,
     RadialPlateWarning,
@@ -178,22 +182,28 @@ def test_isotropic_plate_is_the_effective_thickness_phase(alpha, n):
     )
     k_z = np.sqrt(K0**2 - kx**2 - ky**2)
     cos_t = (np.stack([kx, ky, k_z], -1) @ rotation[:, 2]) / K0
-    expected = np.exp(1j * K0 * d * (np.sqrt(n**2 - (1 - cos_t**2)) - cos_t))
+    # Face to face: the full phase K_z d, with no outside medium subtracted.
+    expected = np.exp(1j * K0 * d * np.sqrt(n**2 - (1 - cos_t**2)))
     # Phase K d ~ 1e4 rad: rounding of the phase is ~1e-12 absolute.
     assert np.max(np.abs(transfer.jones - expected[:, None, None] * np.eye(2))) < 1e-11
 
 
 def test_isotropic_plate_delay_and_gdd_from_the_index_model():
-    """V8: untilted BK7, removed delay d (n_g - 1) / c and GDD d dn_g/domega / c."""
+    """V8: untilted BK7 2 mm, the absolute delay d n_g / c (no air subtracted), the
+    GDD d dn_g/domega / c, and the plane advanced by d."""
     space = FreeGrid(400e-6, 16, 400e-6, 16)
     plane = _plane(space)
     glass = SpatialMedium(material=BK7)
     d = 2e-3
     out, report = transport(plane, [LinearPlate(glass, d, AIR, "reflectionless")])
     diagnostics = report.elements[0].diagnostics
-    expected = d * (_group_index(BK7, OMEGA) - 1.0) / C
+    expected = d * _group_index(BK7, OMEGA) / C
     assert diagnostics["delay_removed"] == pytest.approx(expected, rel=1e-8)
+    assert diagnostics["group_delay_slow"] == pytest.approx(expected, rel=1e-8)
+    assert diagnostics["round_trip_delay_slow"] == pytest.approx(2 * expected, rel=1e-8)
     assert out.reference.delay == pytest.approx(expected, rel=1e-8)
+    assert out.geometry.z == pytest.approx(d, rel=1e-15)
+    assert diagnostics["axial_advance"] == d
     # GDD: the residual spectral phase at the central column, against d/c dn_g/domega.
     column = 0  # kappa = 0
     ratio = out.samples[column, 0] / np.where(
@@ -212,29 +222,49 @@ def test_isotropic_plate_delay_and_gdd_from_the_index_model():
 # ------------------------------------------------------------------------- V9
 
 
+def _ray_trace(alpha: float, n: float, d: float) -> tuple[float, float]:
+    """The isotropic plate's ray on the output plane, tilt about +y, air outside.
+
+    The ray enters at the origin along z, refracts to ``beta`` (Snell), runs to the exit
+    face ``r . n_hat = d`` and continues along z (forwards or back) to the output plane
+    ``z = d cos(alpha)``; its x there, and the output plane's z.
+    """
+    beta = math.asin(math.sin(alpha) / n)
+    inside = np.array([math.sin(alpha - beta), math.cos(alpha - beta)])  # (x, z)
+    normal = np.array([math.sin(alpha), math.cos(alpha)])
+    exit_point = inside * d / float(inside @ normal)
+    return float(exit_point[0]), d * math.cos(alpha)
+
+
 @pytest.mark.parametrize("alpha", [0.3, 0.5236])
 def test_tilted_plate_displacement(alpha):
-    """V9: the lateral displacement d sin(alpha - beta) / cos(beta), towards +x for a
-    tilt about +y, from the reported value and the field's centroid; Q3 both ways."""
+    """V9 and Q3: the window-mode centroid on the output plane against a ray trace,
+    the reported displacement d sin(alpha - beta) / cos(beta), the translation
+    d n_hat_perp and advance d cos(alpha), and the origin mode holding exactly the
+    displacement in the plane's origin."""
     space = FreeGrid(600e-6, 64, 600e-6, 32)
-    plane = _plane(space)
+    plane = _plane(space)  # w = 100 um: z_R = 39 mm >> d, no diffraction to speak of
     glass = SpatialMedium(material=BK7)
     d = 1e-3
     n = _index(BK7, OMEGA)
     beta = math.asin(math.sin(alpha) / n)
     expected = d * math.sin(alpha - beta) / math.cos(beta)
+    ray_x, ray_z = _ray_trace(alpha, n, d)
+    assert ray_x == pytest.approx(expected, rel=1e-13)
     window, report = transport(
         plane, [LinearPlate(glass, d, AIR, "reflectionless", tilt=("y", alpha))]
     )
-    assert report.elements[0].diagnostics["displacement_slow_x"] == pytest.approx(
-        expected, rel=1e-8
-    )
+    diag = report.elements[0].diagnostics
+    assert diag["displacement_slow_x"] == pytest.approx(expected, rel=1e-8)
+    assert diag["translation_x"] == pytest.approx(d * math.sin(alpha), rel=1e-15)
+    assert diag["axial_advance"] == pytest.approx(ray_z, rel=1e-15)
     x, y = _centroid(window, space)
     # The centroid carries the pulse's lateral colour (the shift's dispersion).
-    assert x == pytest.approx(expected, rel=2e-3)
+    assert x == pytest.approx(ray_x, rel=2e-3)
     assert abs(y) < 1e-9
-    assert window.geometry.origin == (0.0, 0.0, 0.0)
-    held, _ = transport(
+    assert window.geometry.origin == pytest.approx((0.0, 0.0, ray_z), abs=1e-18)
+    assert window.geometry.z == pytest.approx(ray_z, rel=1e-15)
+    held, held_report = transport(
         plane,
         [
             LinearPlate(
@@ -247,13 +277,95 @@ def test_tilted_plate_displacement(alpha):
             )
         ],
     )
+    shift = held_report.elements[0].diagnostics["origin_shift_x"]
+    assert shift == diag["displacement_slow_x"]
     assert held.geometry.origin[0] == pytest.approx(expected, rel=1e-8)
-    assert abs(_centroid(held, space)[0]) < 2e-3 * expected
+    assert held.geometry.origin[2] == pytest.approx(ray_z, rel=1e-15)
+    held_x = _centroid(held, space)[0]
+    assert abs(held_x) < 2e-3 * expected
+    # Moving the shift into the origin moves the field by exactly that shift.
+    assert held_x + shift == pytest.approx(x, abs=1e-12)
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.3, 0.5236, 0.9])
+def test_tilted_plate_group_delay(alpha):
+    """The delay between the two planes of an isotropic plate at incidence alpha:
+    tau = d [n n_g - n_a n_ga sin^2 alpha] / (c n cos beta), from d/domega of
+    K_z d = d (omega / c) sqrt(n^2 - n_a^2 sin^2 alpha) at fixed alpha; the reported
+    delay and the phase slope of the field's central column."""
+    space = FreeGrid(1.5e-3, 64, 600e-6, 16)
+    plane = _plane(space, span=(780e-9, 820e-9), fwhm=80e-15)
+    glass = SpatialMedium(material=BK7)
+    d = 1e-3
+    n, n_g = _index(BK7, OMEGA), _group_index(BK7, OMEGA)
+    beta = math.asin(math.sin(alpha) / n)
+    expected = d * (n * n_g - math.sin(alpha) ** 2) / (C * n * math.cos(beta))
+    out, report = transport(
+        plane,
+        [LinearPlate(glass, d, AIR, "reflectionless", tilt=("y", alpha))],
+    )
+    diag = report.elements[0].diagnostics
+    assert diag["group_delay_slow"] == pytest.approx(expected, rel=1e-8)
+    # The central column (kappa = 0): on FieldPlane.samples (optics convention) the
+    # ratio is J exp(-i (phi + omega tau)); its phase slope plus the removed delay.
+    omega = plane.grid.omega
+    near = (np.abs(omega - OMEGA) < 0.02 * OMEGA) & (plane.samples[0, 0] != 0)
+    ratio = out.samples[0, 0, near] / plane.samples[0, 0, near]
+    order = np.argsort(omega[near])
+    slope = np.polyfit(
+        omega[near][order] - OMEGA, np.unwrap(np.angle(ratio[order])), 4
+    )[-2]
+    assert slope + diag["delay_removed"] == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("space_kind", ["cartesian", "radial"])
+def test_untilted_plate_is_the_excess_over_air_then_free_space(space_kind):
+    """Untilted, the face-to-face plate equals the excess over air,
+    exp(i (K_z - k_z^a) d) per column (closed form, isotropic), followed by
+    FreeSpace(d), to rounding."""
+    space = (
+        FreeGrid(600e-6, 32, 600e-6, 32)
+        if space_kind == "cartesian"
+        else RadialGrid(600e-6, 48)
+    )
+    plane = _plane(space)
+    glass = SpatialMedium(material=BK7)
+    d = 2e-3
+    out, report = transport(plane, [LinearPlate(glass, d, AIR, "reflectionless")])
+    omega = plane.grid.omega
+    band = np.abs(plane.samples).sum(axis=(0, 1)) > 0
+    if isinstance(space, FreeGrid):
+        kappa_sq = np.asarray(space.kperp_sq)
+    else:
+        kappa_sq = np.asarray(space.k_r) ** 2
+    n_w = np.where(band, np.real(BK7.index(np.where(band, omega, OMEGA))), 1.0)
+    k_glass = np.sqrt((n_w * omega / C) ** 2 - kappa_sq[:, None] + 0j)
+    k_air = np.sqrt((omega / C) ** 2 - kappa_sq[:, None] + 0j)
+    # FieldPlane.samples carry the optics convention: the factor itself.
+    excess = np.where(band, np.exp(1j * (k_glass - k_air) * d), 0.0)
+    step = dataclasses.replace(plane, samples=plane.samples * excess[:, None, :])
+    reference, free_report = transport(step, [FreeSpace(d, AIR)])
+    diag, free = report.elements[0].diagnostics, free_report.elements[0].diagnostics
+
+    def restored(field, phase, delay):
+        return field * np.exp(1j * (phase + omega * delay))[None, None, :]
+
+    plate_field = restored(out.samples, diag["phase_removed"], diag["delay_removed"])
+    free_field = restored(
+        reference.samples, free["phase_removed"], free["delay_removed"]
+    )
+    # The plate returns both polarisations; the second stays zero to rounding.
+    scale = np.max(np.abs(plate_field))
+    assert np.max(np.abs(plate_field[:, 1])) < 1e-14 * scale
+    error = np.max(np.abs(plate_field[:, :1] - free_field)) / scale
+    # Phases ~ K d ~ 2.4e4 rad: rounding ~ 1e-11.
+    assert error < 1e-10
+    assert out.geometry.z == reference.geometry.z == pytest.approx(d, rel=1e-15)
 
 
 def test_birefringent_group_delays_and_walk_off():
     """V9: untilted calcite. Axis in the face: each eigenpolarisation's delay is
-    d (n_g - 1) / c of its index model. Axis at 45 deg in x-z: the e branch walks off
+    d n_g / c of its index model. Axis at 45 deg in x-z: the e branch walks off
     by -d tan(rho) along x,
     tan(rho) = (n_o^2 - n_e^2) sin cos / (n_e^2 cos^2 + n_o^2 sin^2)."""
     space = FreeGrid(400e-6, 32, 400e-6, 32)
@@ -267,10 +379,10 @@ def test_birefringent_group_delays_and_walk_off():
     diag = report.elements[0].diagnostics
     # calcite is negative: the slow branch is o.
     assert diag["group_delay_slow"] == pytest.approx(
-        d * (_group_index(CALCITE_O, OMEGA) - 1) / C, rel=1e-8
+        d * _group_index(CALCITE_O, OMEGA) / C, rel=1e-8
     )
     assert diag["group_delay_fast"] == pytest.approx(
-        d * (_group_index(CALCITE_E, OMEGA) - 1) / C, rel=1e-8
+        d * _group_index(CALCITE_E, OMEGA) / C, rel=1e-8
     )
     theta = math.pi / 4
     oblique = _axis_orientation(np.array([math.sin(theta), 0.0, math.cos(theta)]))
@@ -322,7 +434,7 @@ def test_waveplate_rotation_against_closed_form(order, fraction):
             permittivity=eps,
         )
         rot = _rotation2(psi)
-        phases = np.stack([n_e_w - 1, n_o_w - 1], -1) * (omega / C * d)[:, None]
+        phases = np.stack([n_e_w, n_o_w], -1) * (omega / C * d)[:, None]
         expected = rot @ (np.exp(1j * phases)[..., None] * rot.T)
         assert np.max(np.abs(transfer.jones - expected)) < 1e-11
         # Crossed analyser and the half-wave rotation at the design wavelength.
@@ -413,7 +525,7 @@ def test_waveplate_on_a_cartesian_plane_at_the_central_column():
     n_o_w = np.real(medium.permittivity[0].index(omega[band]))
     n_e_w = np.real(medium.permittivity[2].index(omega[band]))
     rot = _rotation2(psi)
-    phases = np.stack([n_e_w - 1, n_o_w - 1], -1) * (omega[band] / C * d)[:, None]
+    phases = np.stack([n_e_w, n_o_w], -1) * (omega[band] / C * d)[:, None]
     jones = rot @ (np.exp(1j * phases)[..., None] * rot.T)
     diag = report.elements[0].diagnostics
     affine = np.exp(-1j * (diag["phase_removed"] + omega[band] * diag["delay_removed"]))

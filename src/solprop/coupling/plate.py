@@ -12,22 +12,38 @@ takes the Cartesian path with a tilt about y only. The physical ``kappa`` of a s
 column is ``-k^(s)``; ``J`` is applied to the internal spectrum as its elementwise
 conjugate.
 
-**The plate is thin in the plane's path.** ``J`` compares the field with the plate to
-the field without it, at the same downstream position: the plate replaces the
-outside medium over its own thickness. The output plane is therefore the input
-plane, at the same ``z``; the plate's geometric extent belongs to the free-space
-distances around it.
+**The plate is a face-to-face element with no air in it.** The input plane is the
+beam-frame plane through the point where the axis meets the entrance face; the
+output plane is the beam-frame plane through the exit-face point ``d n_hat``, so it
+lies ``d n_hat_z = d cos(alpha)`` downstream (reported as ``axial_advance``, which
+:func:`solprop.coupling.transport` adds to the plane's ``z`` and origin). The exit
+point sits ``d n_hat_perp`` off the input axis (reported as ``translation_x``/``_y``).
+On both planes the field is the outside field extended by plane waves, exact for an
+infinite slab between equal media. The field is held in the input's window
+coordinates (transverse origin still on the input axis): with ``J`` of
+:func:`~solprop.crystal.plate.plate_transfer` (output origin at the exit point), the
+applied transfer is ``J exp(-i kappa . n_hat_perp d)``, which is the excess over air
+``J exp(-i K_z^a d)`` followed by free space over ``d cos(alpha)``. Untilted, it is
+``J`` itself: the full propagation through ``d``.
 
 **The affine phase.** The phase ``phi_0 + omega tau_0`` of the declared reference
 (the slow or fast branch at the central column, or a stated group delay) is removed
 from the whole field and reported as ``phase_removed`` and ``delay_removed``, which
-:func:`solprop.coupling.transport` adds to the plane's reference.
+:func:`solprop.coupling.transport` adds to the plane's reference. The branch delays
+are absolute: the full delay between the two planes, with no air subtracted.
 
-**The displacement (Q3).** ``displacement="window"`` leaves the beam's lateral shift
-in the field. ``"origin"`` removes the reference branch's shift at the carrier,
-``Delta = -grad_kappa arg J`` at ``kappa = 0``, as the linear phase
+**The displacement (Q3).** ``displacement="window"`` leaves the beam's whole lateral
+shift in the field, the window origin unchanged. ``"origin"`` removes the reference
+branch's shift at the carrier, ``Delta = -grad_kappa arg(J exp(-i kappa . n_hat_perp
+d))`` at ``kappa = 0`` (relative to the input axis; for an isotropic plate the
+classic ``d sin(alpha - beta) / cos(beta)``), as the linear phase
 ``exp(+i kappa . Delta)``, and reports it as ``origin_shift_x``/``_y`` (m, the plane's
 own axes), which ``transport`` adds to the plane's origin.
+
+**The window.** Like any propagation the plate moves content laterally in the
+window. The prototype has no ray (Nyquist) test like
+:class:`~solprop.coupling.FreeSpace`'s; it reports the output's share in the window's
+outer band as ``edge_share`` and refuses a share above ``edge_tolerance``.
 """
 
 import math
@@ -44,6 +60,7 @@ from solprop.coupling.elements import (
     ElementResult,
     SpatialState,
     _band,
+    _edge_share,
     _Extras,
     _flux,
     _measure,
@@ -100,6 +117,9 @@ def _sample_weights(state: SpatialState) -> Float[np.ndarray, "n_modes n_omega"]
 class LinearPlate:
     """A plate of a crystal or an isotropic medium between two equal media.
 
+    Face to face, with no air in it: the output plane lies ``d cos(alpha)``
+    downstream of the input, through the exit-face point (module docstring).
+
     Attributes
     ----------
     medium : CrystalMedium or SpatialMedium
@@ -132,6 +152,10 @@ class LinearPlate:
         On a Cartesian plane, the relative sample energy below which a sample is
         not solved but removed and reported (section 6.8's content mask). The
         default 0 solves every sample that holds any field, which is exact.
+    edge_tolerance : float
+        The largest share of the output field in the window's outer band
+        (:class:`~solprop.coupling.FreeSpace`'s measure); above it the plate is
+        refused: the window is too small for the beam's lateral motion.
     """
 
     medium: CrystalMedium | SpatialMedium
@@ -147,6 +171,7 @@ class LinearPlate:
     separation_margin: float = 1e-3
     cutoff_fraction: float = 0.05
     content_floor: float = 0.0
+    edge_tolerance: float = 1e-4
 
     # ----------------------------------------------------------------- set-up
 
@@ -228,7 +253,10 @@ class LinearPlate:
     ) -> dict[str, float | np.ndarray]:
         """Return the central column's phases, delays and displacements at the carrier.
 
-        Central differences of ``(K_zj - K_z^a) d`` in frequency and in ``kappa``.
+        Central differences of the applied phase ``K_zj d - kappa . n_hat_perp d`` (the
+        window-coordinate transfer) in frequency and in ``kappa``. At ``kappa = 0`` the
+        lateral term vanishes for every frequency, so the delays are ``d/domega
+        (K_zj d)``: absolute, the full delay between the two planes.
         """
         h = _STEP
         n_a = float(np.real(self.outside.index(np.array([omega0])))[0])
@@ -241,21 +269,21 @@ class LinearPlate:
         if not np.all(transfer.live):
             msg = "the plate does not propagate its central column at the carrier"
             raise CouplingError(msg)
-        phase = transfer.phase  # (7, 2)
+        normal = rotation[:, 2]
+        lateral = (kx * normal[0] + ky * normal[1]) * self.thickness
+        phase = transfer.phase - lateral[:, None]  # (7, 2), window coordinates
         delays = (phase[2] - phase[0]) / (2 * h * omega0)
         shift_x = -(phase[4] - phase[3]) / (2 * h * k)
         shift_y = -(phase[6] - phase[5]) / (2 * h * k)
-        # The replaced outside path's own axial wavenumber, for the round trip.
-        normal = rotation[:, 2]
-        kz_a = n_out[:3] * omegas[:3] / C * normal[2]
-        outside_delay = (kz_a[2] - kz_a[0]) * self.thickness / (2 * h * omega0)
         return {
             "phase": phase[1],
             "delays": delays,
             "shift_x": shift_x,
             "shift_y": shift_y,
-            "round_trip": 2 * (delays + outside_delay),
+            # There and back through the same plate between the same two planes.
+            "round_trip": 2 * delays,
             "axes": transfer.axes[1],
+            "translation": self.thickness * normal,
         }
 
     def _affine(
@@ -292,14 +320,16 @@ class LinearPlate:
         Returns
         -------
         ElementResult
-            The output plane (same position) and the report.
+            The output plane, ``d cos(alpha)`` downstream in the input's window
+            coordinates, and the report.
 
         Raises
         ------
         CouplingError
             If the plate is invalid, not in the plane's medium, tilted on a
-            radial plane or about any axis but y on a line plane, or its central
-            column does not propagate.
+            radial plane or about any axis but y on a line plane, its central
+            column does not propagate, or the output fills the window's outer band
+            beyond `edge_tolerance`.
         """
         self._validate(state)
         grid = state.grid
@@ -328,6 +358,7 @@ class LinearPlate:
                 rotation,
                 affine,
                 (shift_x, shift_y),
+                np.asarray(central["translation"]),
             )
         else:
             out, lost, dead, diagnostics = self._radial(
@@ -342,7 +373,16 @@ class LinearPlate:
                 affine,
             )
         after = state.with_spectrum(out)
+        edge = _edge_share(after)
+        if edge > self.edge_tolerance:
+            msg = (
+                f"the plate's output puts {edge:.3e} of itself in the window's outer "
+                f"band, above {self.edge_tolerance:g}: the beam's lateral motion "
+                "through the plate meets the window's edge; enlarge the window"
+            )
+            raise CouplingError(msg)
         delays = np.asarray(central["delays"])
+        translation = np.asarray(central["translation"])
         diagnostics |= {
             "delay_removed": tau,
             "phase_removed": phi,
@@ -356,6 +396,10 @@ class LinearPlate:
             "round_trip_delay_fast": float(np.asarray(central["round_trip"])[1]),
             "origin_shift_x": shift_x,
             "origin_shift_y": shift_y,
+            "axial_advance": float(translation[2]),
+            "translation_x": float(translation[0]),
+            "translation_y": float(translation[1]),
+            "edge_share": edge,
         }
         name = "isotropic" if isinstance(self.medium, SpatialMedium) else "crystal"
         tilt = 0.0 if self.tilt is None else float(self.tilt[1])
@@ -381,8 +425,13 @@ class LinearPlate:
         rotation: np.ndarray,
         affine: np.ndarray,
         shift: tuple[float, float],
+        translation: np.ndarray,
     ) -> tuple[np.ndarray, float, float, dict[str, float]]:
         """Apply the exact per-sample transfer on the occupied samples.
+
+        ``J exp(-i kappa . n_hat_perp d)``: `translation` is ``d n_hat`` in the beam
+        frame; its transverse part moves the output's origin from the exit point
+        back onto the input axis (module docstring).
 
         A sample is solved when its energy exceeds `content_floor` times the
         largest sample's (exactly zero samples are never solved); the others are
@@ -410,7 +459,10 @@ class LinearPlate:
             transfer = self._transfer(
                 omega[w], kx, ky, n_a[w], inside_used[position[w]], rotation
             )
-            linear = np.exp(1j * (kx * shift[0] + ky * shift[1]))
+            linear = np.exp(
+                1j
+                * (kx * (shift[0] - translation[0]) + ky * (shift[1] - translation[1]))
+            )
             jones = transfer.jones * (affine[w] * linear)[:, None, None]
             optics = optics_all[c, :, w]  # (n_s, 2)
             result[c, :, w] = np.einsum("sij,sj->si", jones, optics)

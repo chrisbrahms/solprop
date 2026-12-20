@@ -276,9 +276,10 @@ def _geometry(
 ) -> PlaneGeometry:
     """Return the output plane's geometry.
 
-    Without a declaration the plane moves forward by every gap's distance along its
-    current normal and keeps its origin otherwise; a gap leaves it away from any
-    declared jump (no side); its axes are the state's frame, turned by any mirror.
+    Without a declaration the plane moves forward by every gap's distance and every
+    plate's ``axial_advance`` along its current normal and keeps its origin
+    otherwise; a gap leaves it away from any declared jump (no side); its axes are
+    the state's frame, turned by any mirror.
 
     - ``state``: the output state, whose frame holds the output axes.
     - ``declared``: the caller's output geometry, checked against the output axes.
@@ -313,6 +314,10 @@ def _geometry(
         )
         for report in reports
     }
+    advances = {
+        report.position: float(report.diagnostics.get("axial_advance", 0.0))
+        for report in reports
+    }
     for position, item in enumerate(elements):
         shift = shifts.get(position, (0.0, 0.0))
         if shift != (0.0, 0.0):
@@ -322,6 +327,13 @@ def _geometry(
                 msg = "an origin shift after a mirror is not tracked by this prototype"
                 raise CouplingError(msg)
             origin = origin + shift[0] * x_axis_in + shift[1] * y_axis_in
+        advance = advances.get(position, 0.0)
+        if advance != 0.0:
+            # A plate is face to face (SEP 62 section 4.7): its output plane lies
+            # d cos(alpha) downstream along the beam's current direction.
+            z += advance
+            origin = origin + advance * direction
+            side = None
         if isinstance(item, FreeSpace):
             z += item.distance
             origin = origin + item.distance * direction
