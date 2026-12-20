@@ -272,6 +272,7 @@ def _geometry(
     state: SpatialState,
     elements: Sequence[object],
     declared: PlaneGeometry | None,
+    reports: Sequence[ElementReport] = (),
 ) -> PlaneGeometry:
     """Return the output plane's geometry.
 
@@ -302,7 +303,25 @@ def _geometry(
     origin = np.array(geometry.origin)
     side: FluxSide | None = geometry.side
     direction = np.array(geometry.normal)
-    for item in elements:
+    x_axis_in = np.array(geometry.x_axis)
+    y_axis_in = np.array(geometry.y_axis)
+    mirrored = False
+    shifts = {
+        report.position: (
+            float(report.diagnostics.get("origin_shift_x", 0.0)),
+            float(report.diagnostics.get("origin_shift_y", 0.0)),
+        )
+        for report in reports
+    }
+    for position, item in enumerate(elements):
+        shift = shifts.get(position, (0.0, 0.0))
+        if shift != (0.0, 0.0):
+            # A plate's lateral displacement held in the origin (SEP 62 Q3), in
+            # the plane's own axes; the prototype tracks them only before a mirror.
+            if mirrored:
+                msg = "an origin shift after a mirror is not tracked by this prototype"
+                raise CouplingError(msg)
+            origin = origin + shift[0] * x_axis_in + shift[1] * y_axis_in
         if isinstance(item, FreeSpace):
             z += item.distance
             origin = origin + item.distance * direction
@@ -310,6 +329,7 @@ def _geometry(
         elif isinstance(item, Mirror):
             outgoing = np.asarray(item.outgoing, dtype=float)
             direction = outgoing / np.linalg.norm(outgoing)
+            mirrored = True
     return PlaneGeometry(
         z,
         side,
@@ -392,7 +412,7 @@ def transport(
         raise CouplingError(msg)
     final, report = _sequence(state, elements, frame, track=True)
     reference = _reference(plane.reference, report.elements)
-    output = _geometry(plane, final, elements, geometry)
+    output = _geometry(plane, final, elements, geometry, report.elements)
     flux = SpatialFlux.resolve(
         final.grid, final.space, final.medium, z=output.z, side=output.side
     )

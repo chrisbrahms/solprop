@@ -1,0 +1,576 @@
+# SPDX-FileCopyrightText: 2026 John C. Travers and contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""The linear plate against closed forms (SEP 62 section 4.7: V8, V9, V22, V23, V24).
+
+Everything is in the optics convention with the physical ``kappa``; on stored arrays
+the column ``c`` holds ``kappa = -k^(s)``. Calcite and crystalline quartz have no index
+model in optmat: the Sellmeier fits below are illustrative (G. Ghosh, Opt. Commun.
+163, 95 (1999), transcribed from memory, not checked against the paper) and serve
+only as plausible dispersion for the tests. MgF2 is optmat's Dodge (1984) model.
+"""
+
+import math
+
+import numpy as np
+import pytest
+from scipy.interpolate import CubicSpline
+
+from solprop.constants import C
+from solprop.coupling import (
+    FieldPlane,
+    LinearPlate,
+    PlaneGeometry,
+    RadialPlateWarning,
+    transport,
+)
+from solprop.crystal import CrystalMedium, CrystalOrientation
+from solprop.crystal.plate import plate_transfer, tilt_rotation
+from solprop.fourier import spectrum_to_internal
+from solprop.grid import EnvelopeGrid, FreeGrid, RadialGrid
+from solprop.physdata import SellmeierGlass, magnesium_fluoride
+from solprop.pulses import GaussianPulse, SpatialPulse
+from solprop.spatial import SpatialMedium
+
+LAMBDA = 800e-9
+OMEGA = 2 * math.pi * C / LAMBDA
+K0 = OMEGA / C
+AIR = SpatialMedium(material=1.0 + 0j)
+
+
+def _sellmeier(poles: tuple[tuple[float, float], ...], name: str) -> SellmeierGlass:
+    """A test-only index; a pole at zero wavelength is a constant term."""
+    return SellmeierGlass(
+        name=name,
+        source="illustrative",
+        wavelength_range=(2e-7, 5e-6),
+        citation="Ghosh 1999 form, transcribed from memory; illustrative only",
+        poles=poles,
+    )
+
+
+CALCITE_O = _sellmeier(
+    (
+        (0.73358749, 0.0),
+        (0.96464345, math.sqrt(1.94325203e-2)),
+        (1.82831454, math.sqrt(120.0)),
+    ),
+    "calcite o (illustrative)",
+)
+CALCITE_E = _sellmeier(
+    (
+        (0.35859695, 0.0),
+        (0.82427830, math.sqrt(1.06689543e-2)),
+        (0.14429128, math.sqrt(120.0)),
+    ),
+    "calcite e (illustrative)",
+)
+QUARTZ_O = _sellmeier(
+    ((0.28604141, 0.0), (1.07044083, math.sqrt(1.00585997e-2)), (1.10202242, 10.0)),
+    "quartz o (illustrative)",
+)
+QUARTZ_E = _sellmeier(
+    ((0.28851804, 0.0), (1.09509924, math.sqrt(1.02101864e-2)), (1.15662475, 10.0)),
+    "quartz e (illustrative)",
+)
+BK7 = _sellmeier(
+    (
+        (1.03961212, math.sqrt(0.00600069867)),
+        (0.231792344, math.sqrt(0.0200179144)),
+        (1.01046945, math.sqrt(103.560653)),
+    ),
+    "BK7 (illustrative)",
+)
+
+
+def _uniaxial(ordinary, extraordinary) -> CrystalMedium:
+    return CrystalMedium.uniaxial(
+        ordinary=ordinary,
+        extraordinary=extraordinary,
+        chi2=np.zeros((3, 6)),
+        form="d",
+        source="no tensor: a linear plate",
+        symmetry_tolerance=0.0,
+    )
+
+
+CRYSTALS = {
+    "calcite": _uniaxial(CALCITE_O, CALCITE_E),
+    "quartz": _uniaxial(QUARTZ_O, QUARTZ_E),
+    "MgF2": _uniaxial(magnesium_fluoride(axis="o"), magnesium_fluoride(axis="e")),
+}
+
+
+def _axis_orientation(axis: np.ndarray) -> CrystalOrientation:
+    """The orientation with the optic axis (principal 3) along `axis`, plate frame."""
+    third = np.asarray(axis, float) / np.linalg.norm(axis)
+    helper = np.array([0.0, 0.0, 1.0]) if abs(third[2]) < 0.9 else np.array([1.0, 0, 0])
+    first = np.cross(helper, third)
+    first /= np.linalg.norm(first)
+    second = np.cross(third, first)
+    return CrystalOrientation(np.stack([first, second, third], axis=-1))
+
+
+def _in_face(psi: float) -> CrystalOrientation:
+    """Optic axis in the plate's face at `psi` from the beam's x."""
+    return _axis_orientation(np.array([math.cos(psi), math.sin(psi), 0.0]))
+
+
+def _index(model, omega):
+    return float(np.real(model.index(np.array([omega])))[0])
+
+
+def _group_index(model, omega):
+    values = np.array([omega])
+    return float(np.real(model.index(values) + omega * model.dindex_domega(values))[0])
+
+
+def _plane(
+    space, *, waist=100e-6, polarisation=None, fwhm=30e-15, span=(700e-9, 920e-9)
+):
+    grid = EnvelopeGrid.from_limits(0.1, LAMBDA, span, 400e-15)
+    pulse = GaussianPulse(wavelength=LAMBDA, fwhm=fwhm, energy=1e-6)
+    beam = (
+        SpatialPulse(pulse, waist)
+        if polarisation is None
+        else SpatialPulse(pulse, waist, jones=polarisation)
+    )
+    return FieldPlane.from_pulse(
+        beam, grid, PlaneGeometry(0.0), space=space, medium=AIR
+    )
+
+
+def _centroid(plane: FieldPlane, space: FreeGrid, component: int = 0):
+    """Intensity centroid ``(x, y)`` of one stored component, m."""
+    internal = spectrum_to_internal(plane.samples, kind=plane.grid.kind)
+    shape = (space.n_y, space.n_x, -1)
+    field = np.fft.ifft2(internal[:, component, :].reshape(shape), axes=(0, 1))
+    intensity = np.sum(np.abs(field) ** 2, axis=-1)
+    total = intensity.sum()
+    return (
+        float(np.sum(intensity.sum(0) * space.x) / total),
+        float(np.sum(intensity.sum(1) * space.y) / total),
+    )
+
+
+# ------------------------------------------------------------------------- V8
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.2, 0.5])
+@pytest.mark.parametrize("n", [1.5, 2.2])
+def test_isotropic_plate_is_the_effective_thickness_phase(alpha, n):
+    """V8/V9: reflectionless isotropic J per plane wave against the closed form."""
+    rng = np.random.default_rng(8)
+    kx = rng.uniform(-0.2, 0.2, 40) * K0
+    ky = rng.uniform(-0.2, 0.2, 40) * K0
+    rotation = tilt_rotation((0.3, 1.0), alpha)
+    d = 1e-3
+    transfer = plate_transfer(
+        np.full(40, OMEGA),
+        kx,
+        ky,
+        outside_index=1.0,
+        thickness=d,
+        rotation=rotation,
+        model="reflectionless",
+        inside_index=np.full(40, n),
+    )
+    k_z = np.sqrt(K0**2 - kx**2 - ky**2)
+    cos_t = (np.stack([kx, ky, k_z], -1) @ rotation[:, 2]) / K0
+    expected = np.exp(1j * K0 * d * (np.sqrt(n**2 - (1 - cos_t**2)) - cos_t))
+    # Phase K d ~ 1e4 rad: rounding of the phase is ~1e-12 absolute.
+    assert np.max(np.abs(transfer.jones - expected[:, None, None] * np.eye(2))) < 1e-11
+
+
+def test_isotropic_plate_delay_and_gdd_from_the_index_model():
+    """V8: untilted BK7, removed delay d (n_g - 1) / c and GDD d dn_g/domega / c."""
+    space = FreeGrid(400e-6, 16, 400e-6, 16)
+    plane = _plane(space)
+    glass = SpatialMedium(material=BK7)
+    d = 2e-3
+    out, report = transport(plane, [LinearPlate(glass, d, AIR, "reflectionless")])
+    diagnostics = report.elements[0].diagnostics
+    expected = d * (_group_index(BK7, OMEGA) - 1.0) / C
+    assert diagnostics["delay_removed"] == pytest.approx(expected, rel=1e-8)
+    assert out.reference.delay == pytest.approx(expected, rel=1e-8)
+    # GDD: the residual spectral phase at the central column, against d/c dn_g/domega.
+    column = 0  # kappa = 0
+    ratio = out.samples[column, 0] / np.where(
+        plane.samples[column, 0] != 0, plane.samples[column, 0], 1
+    )
+    omega = plane.grid.omega
+    near = np.abs(omega - OMEGA) < 0.02 * OMEGA
+    phase = np.unwrap(np.angle(ratio[near]))
+    gdd = np.polyfit(omega[near] - OMEGA, phase, 4)[-3] * 2
+    h = 1e-4 * OMEGA
+    dng = (_group_index(BK7, OMEGA + h) - _group_index(BK7, OMEGA - h)) / (2 * h)
+    assert gdd == pytest.approx(d * dng / C, rel=1e-4)
+    assert abs(report.elements[0].approximation_error) < 1e-12 * report.energy_in
+
+
+# ------------------------------------------------------------------------- V9
+
+
+@pytest.mark.parametrize("alpha", [0.3, 0.5236])
+def test_tilted_plate_displacement(alpha):
+    """V9: the lateral displacement d sin(alpha - beta) / cos(beta), towards +x for a
+    tilt about +y, from the reported value and the field's centroid; Q3 both ways."""
+    space = FreeGrid(600e-6, 64, 600e-6, 32)
+    plane = _plane(space)
+    glass = SpatialMedium(material=BK7)
+    d = 1e-3
+    n = _index(BK7, OMEGA)
+    beta = math.asin(math.sin(alpha) / n)
+    expected = d * math.sin(alpha - beta) / math.cos(beta)
+    window, report = transport(
+        plane, [LinearPlate(glass, d, AIR, "reflectionless", tilt=("y", alpha))]
+    )
+    assert report.elements[0].diagnostics["displacement_slow_x"] == pytest.approx(
+        expected, rel=1e-8
+    )
+    x, y = _centroid(window, space)
+    # The centroid carries the pulse's lateral colour (the shift's dispersion).
+    assert x == pytest.approx(expected, rel=2e-3)
+    assert abs(y) < 1e-9
+    assert window.geometry.origin == (0.0, 0.0, 0.0)
+    held, _ = transport(
+        plane,
+        [
+            LinearPlate(
+                glass,
+                d,
+                AIR,
+                "reflectionless",
+                tilt=("y", alpha),
+                displacement="origin",
+            )
+        ],
+    )
+    assert held.geometry.origin[0] == pytest.approx(expected, rel=1e-8)
+    assert abs(_centroid(held, space)[0]) < 2e-3 * expected
+
+
+def test_birefringent_group_delays_and_walk_off():
+    """V9: untilted calcite. Axis in the face: each eigenpolarisation's delay is
+    d (n_g - 1) / c of its index model. Axis at 45 deg in x-z: the e branch walks off
+    by -d tan(rho) along x,
+    tan(rho) = (n_o^2 - n_e^2) sin cos / (n_e^2 cos^2 + n_o^2 sin^2)."""
+    space = FreeGrid(400e-6, 32, 400e-6, 32)
+    plane = _plane(space, polarisation=(1.0, 1.0))
+    medium = CRYSTALS["calcite"]
+    d = 1e-3
+    _, report = transport(
+        plane,
+        [LinearPlate(medium, d, AIR, "reflectionless", orientation=_in_face(0.0))],
+    )
+    diag = report.elements[0].diagnostics
+    # calcite is negative: the slow branch is o.
+    assert diag["group_delay_slow"] == pytest.approx(
+        d * (_group_index(CALCITE_O, OMEGA) - 1) / C, rel=1e-8
+    )
+    assert diag["group_delay_fast"] == pytest.approx(
+        d * (_group_index(CALCITE_E, OMEGA) - 1) / C, rel=1e-8
+    )
+    theta = math.pi / 4
+    oblique = _axis_orientation(np.array([math.sin(theta), 0.0, math.cos(theta)]))
+    out, report = transport(
+        plane, [LinearPlate(medium, d, AIR, "reflectionless", orientation=oblique)]
+    )
+    diag = report.elements[0].diagnostics
+    n_o, n_e = _index(CALCITE_O, OMEGA), _index(CALCITE_E, OMEGA)
+    s, c = math.sin(theta), math.cos(theta)
+    tan_rho = (n_o**2 - n_e**2) * s * c / (n_e**2 * c**2 + n_o**2 * s**2)
+    assert diag["displacement_fast_x"] == pytest.approx(-d * tan_rho, rel=1e-7)
+    assert abs(diag["displacement_slow_x"]) < 1e-12
+    # e is polarised along x here, o along y: the centroids of the two components.
+    assert _centroid(out, space, 0)[0] == pytest.approx(-d * tan_rho, rel=2e-3)
+    assert abs(_centroid(out, space, 1)[0]) < 1e-3 * d * tan_rho
+
+
+# ------------------------------------------------------------------------- V23
+
+
+def _rotation2(psi):
+    return np.array([[math.cos(psi), -math.sin(psi)], [math.sin(psi), math.cos(psi)]])
+
+
+@pytest.mark.parametrize("order", [0, 7])
+@pytest.mark.parametrize("fraction", [0.5, 0.25])
+def test_waveplate_rotation_against_closed_form(order, fraction):
+    """V23 rotation: MgF2 half- and quarter-wave plates, zero- and multi-order, the
+    axis at 0 to 90 deg; J against R diag(e^{i phi_e}, e^{i phi_o}) R^T per bin."""
+    medium = CRYSTALS["MgF2"]
+    n_o, n_e = (
+        _index(magnesium_fluoride(axis="o"), OMEGA),
+        _index(magnesium_fluoride(axis="e"), OMEGA),
+    )
+    d = (order + fraction) * LAMBDA / (n_e - n_o)
+    omega = OMEGA * np.linspace(0.9, 1.1, 21)
+    n_o_w = np.real(medium.permittivity[0].index(omega))
+    n_e_w = np.real(medium.permittivity[2].index(omega))
+    for psi in np.radians(np.arange(0, 91, 15)):
+        eps = medium.permittivity_lab(omega, _in_face(psi))
+        transfer = plate_transfer(
+            omega,
+            np.zeros_like(omega),
+            np.zeros_like(omega),
+            outside_index=1.0,
+            thickness=d,
+            rotation=np.eye(3),
+            model="reflectionless",
+            permittivity=eps,
+        )
+        rot = _rotation2(psi)
+        phases = np.stack([n_e_w - 1, n_o_w - 1], -1) * (omega / C * d)[:, None]
+        expected = rot @ (np.exp(1j * phases)[..., None] * rot.T)
+        assert np.max(np.abs(transfer.jones - expected)) < 1e-11
+        # Crossed analyser and the half-wave rotation at the design wavelength.
+        centre = transfer.jones[10]
+        through = abs((centre @ np.array([1.0, 0.0]))[1]) ** 2
+        gamma = 2 * math.pi * fraction
+        assert through == pytest.approx(
+            math.sin(2 * psi) ** 2 * math.sin(gamma / 2) ** 2, abs=1e-10
+        )
+        if fraction == 0.5:
+            out = centre @ np.array([1.0, 0.0])
+            out = out * np.exp(-1j * np.angle(out[np.argmax(np.abs(out))]))
+            assert np.allclose(
+                np.real(out) * np.sign(np.real(out[0]) or 1),
+                np.array([math.cos(2 * psi), math.sin(2 * psi)])
+                * np.sign(math.cos(2 * psi) or 1),
+                atol=1e-10,
+            )
+
+
+@pytest.mark.parametrize("model", ["reflectionless", "fresnel"])
+@pytest.mark.parametrize("about", ["normal to the axis", "the axis"])
+def test_tilted_waveplate_retardance_and_transmission(model, about):
+    """V23 incidence: axis along x, tilt about y (plane of incidence holds the axis) or
+    about x (the axis itself), 0 to 40 deg; retardance against the uniaxial closed
+    forms; Fresnel moduli against the equal-flux transmittance of each face."""
+    medium = CRYSTALS["MgF2"]
+    n_o, n_e = (_index(medium.permittivity[i], OMEGA) for i in (0, 2))
+    d = 7.5 * LAMBDA / (n_e - n_o)
+    eps = medium.permittivity_lab(np.array([OMEGA]), _in_face(0.0))[0]
+    for alpha in np.radians([0.0, 10.0, 20.0, 30.0, 40.0]):
+        axis = (0.0, 1.0) if about == "normal to the axis" else (1.0, 0.0)
+        transfer = plate_transfer(
+            np.array([OMEGA]),
+            np.zeros(1),
+            np.zeros(1),
+            outside_index=1.0,
+            thickness=d,
+            rotation=tilt_rotation(axis, alpha),
+            model=model,
+            permittivity=eps,
+        )
+        jones = transfer.jones[0]
+        s2 = math.sin(alpha) ** 2
+        kz_o = K0 * math.sqrt(n_o**2 - s2)
+        if about == "normal to the axis":
+            kz_e = (n_e / n_o) * kz_o
+            e_index, o_index = 0, 1  # e is p (beam x), o is s (beam y)
+        else:
+            kz_e = K0 * math.sqrt(n_e**2 - s2)
+            e_index, o_index = 0, 1  # e along the axis = beam x (s); o is p (beam y)
+        gamma = (kz_e - kz_o) * d
+        assert abs(jones[0, 1]) < 1e-12 and abs(jones[1, 0]) < 1e-12
+        measured = np.angle(jones[e_index, e_index] * np.conj(jones[o_index, o_index]))
+        assert abs(np.angle(np.exp(1j * (measured - gamma)))) < 1e-10
+        if model == "reflectionless":
+            assert np.allclose(np.abs(np.diag(jones)), 1.0, atol=1e-12)
+            continue
+        kz_a = K0 * math.cos(alpha)
+
+        def through(y_a, y_c):
+            return 4 * y_a * y_c / (y_a + y_c) ** 2
+
+        # s admittance K_z / k0; p admittance eps_t k0 / K_z (eps_t tangential to the
+        # plane of incidence). Both exact here.
+        if about == "normal to the axis":
+            t_e = through(1.0 / (kz_a / K0), n_e**2 / (kz_e / K0))  # p, eps_xx = n_e^2
+            t_o = through(kz_a / K0, kz_o / K0)  # s
+        else:
+            t_e = through(kz_a / K0, kz_e / K0)  # s, along the axis
+            t_o = through(1.0 / (kz_a / K0), n_o**2 / (kz_o / K0))  # p, isotropic n_o
+        assert abs(jones[e_index, e_index]) == pytest.approx(t_e, rel=1e-12)
+        assert abs(jones[o_index, o_index]) == pytest.approx(t_o, rel=1e-12)
+
+
+def test_waveplate_on_a_cartesian_plane_at_the_central_column():
+    """V23 on a grid: a Cartesian plane's central column carries the closed form."""
+    space = FreeGrid(400e-6, 16, 400e-6, 16)
+    plane = _plane(space)
+    medium = CRYSTALS["MgF2"]
+    n_o, n_e = (_index(medium.permittivity[i], OMEGA) for i in (0, 2))
+    d = 0.5 * LAMBDA / (n_e - n_o)
+    psi = math.radians(22.5)
+    plate = LinearPlate(medium, d, AIR, "reflectionless", orientation=_in_face(psi))
+    out, report = transport(plane, [plate])
+    omega = plane.grid.omega
+    band = plane.samples[0, 0] != 0
+    n_o_w = np.real(medium.permittivity[0].index(omega[band]))
+    n_e_w = np.real(medium.permittivity[2].index(omega[band]))
+    rot = _rotation2(psi)
+    phases = np.stack([n_e_w - 1, n_o_w - 1], -1) * (omega[band] / C * d)[:, None]
+    jones = rot @ (np.exp(1j * phases)[..., None] * rot.T)
+    diag = report.elements[0].diagnostics
+    affine = np.exp(-1j * (diag["phase_removed"] + omega[band] * diag["delay_removed"]))
+    expected = jones[:, :, 0] * (plane.samples[0, 0, band] * affine)[:, None]
+    assert np.allclose(
+        out.samples[0, :, band], expected, rtol=0, atol=1e-10 * np.max(np.abs(expected))
+    )
+
+
+# ------------------------------------------------------------------------- V24
+
+
+def test_translating_wedge_interferometer():
+    """V24: plate A (axis y), plate B (axis x, d_B scanned), plate C (axis along the
+    beam, d_C = D - d_B); input at 45 deg. The x-y replica delay against
+    (d_A - d_B) delta_eo, its phase against omega0 (delta_gpo - delta_gpe) Delta d_B,
+    and the constant arrival of the y replica (o in B and C)."""
+    medium = CRYSTALS["quartz"]
+    n_o, n_e = _index(QUARTZ_O, OMEGA), _index(QUARTZ_E, OMEGA)
+    g_o, g_e = _group_index(QUARTZ_O, OMEGA), _group_index(QUARTZ_E, OMEGA)
+    d_a, total = 2e-3, 4e-3
+    h = 1e-5 * OMEGA
+    omega = OMEGA + np.array([-h, 0.0, h])
+    zeros = np.zeros(3)
+
+    def jones(orientation, d):
+        eps = medium.permittivity_lab(omega, orientation)
+        return plate_transfer(
+            omega,
+            zeros,
+            zeros,
+            outside_index=1.0,
+            thickness=d,
+            rotation=np.eye(3),
+            model="reflectionless",
+            permittivity=eps,
+        ).jones
+
+    along_y, along_x = _in_face(math.pi / 2), _in_face(0.0)
+    along_z = _axis_orientation(np.array([0.0, 0.0, 1.0]))
+    delays, phases, arrival = [], [], []
+    scan = np.linspace(1.5e-3, 2.5e-3, 5)
+    for d_b in scan:
+        system = jones(along_z, total - d_b) @ jones(along_x, d_b) @ jones(along_y, d_a)
+        e_x = system[:, 0, 0]  # x in, x out (diagonal plates)
+        e_y = system[:, 1, 1]
+        relative = np.unwrap(np.angle(e_y * np.conj(e_x)))
+        delays.append((relative[2] - relative[0]) / (2 * h))
+        phases.append(relative[1])
+        arrival.append(np.diff(np.unwrap(np.angle(e_y)))[0] / h)
+    delays, phases = np.array(delays), np.array(phases)
+    delta_eo = (g_e - g_o) / C
+    # y is e in A and o in B; x is o in A and e in B:
+    # tau_y - tau_x = (d_A - d_B) delta_eo.
+    assert np.allclose(delays, (d_a - scan) * delta_eo, rtol=1e-6, atol=1e-21)
+    # The fringe phase relative to the carrier-times-delay, per unit d_B.
+    residual = np.unwrap(phases - OMEGA * delays)
+    delta_gpo, delta_gpe = (g_o - n_o) / C, (g_e - n_e) / C
+    slope = np.polyfit(scan, residual, 1)[0]
+    # The spec's delay is y relative to x and its phase x relative to y: here both
+    # are y relative to x, so the phase slope carries the opposite sign.
+    assert slope == pytest.approx(-OMEGA * (delta_gpo - delta_gpe), rel=1e-6)
+    assert np.ptp(arrival) < 1e-9 * abs(arrival[0])
+
+
+# ------------------------------------------------------------------------- V22
+
+
+def _interpolated_ratio(radial_space, radial_out, radial_in, kappa):
+    """The radial plate's effective J a per ring, interpolated to Cartesian |kappa|."""
+    k_r = np.asarray(radial_space.k_r)
+    reference = radial_in[:, 0, :]
+    keep = np.abs(reference) > 1e-9 * np.max(np.abs(reference))
+    safe = np.where(keep, reference, 1.0)
+    ratio = np.where(keep[:, None, :], radial_out / safe[:, None, :], 0.0)
+    spline = CubicSpline(k_r, ratio, axis=0)
+    return np.where(kappa[:, None, None] <= k_r[-1], spline(kappa), 0.0)
+
+
+CASES = [
+    ("calcite", 3e-3, 1e-3, "in-face", 0.0),
+    ("calcite", 3e-3, 1e-3, "in-face", math.pi / 4),
+    ("MgF2", 3e-3, 1e-3, "in-face", math.pi / 4),
+    ("quartz", 3e-3, 1e-3, "in-face", math.pi / 8),
+    ("quartz", 0.2e-3, 1e-3, "oblique", 0.0),
+    ("calcite", 0.2e-3, 1e-3, "oblique", 0.0),
+]
+
+
+@pytest.mark.parametrize(("name", "d", "waist", "cut", "psi"), CASES)
+def test_radial_approximation_against_the_cartesian_plate(name, d, waist, cut, psi):
+    """V22: the radial approximation's field against the exact plate on a Cartesian
+    grid; the reported estimate tracks the measured error; the warning above 1e-3."""
+    medium = CRYSTALS[name]
+    if cut == "in-face":
+        orientation = _in_face(psi)
+    else:
+        orientation = _axis_orientation(np.array([1.0, 0.0, 1.0]))
+    span = (780e-9, 820e-9)
+    cart = FreeGrid(5 * waist, 64, 5 * waist, 64)
+    radial = RadialGrid(5 * waist, 96)
+    plate = LinearPlate(medium, d, AIR, "reflectionless", orientation=orientation)
+    plane_c = _plane(cart, waist=waist, fwhm=60e-15, span=span)
+    plane_r = _plane(radial, waist=waist, fwhm=60e-15, span=span)
+    exact, _ = transport(plane_c, [plate])
+    with pytest.warns(RadialPlateWarning) if cut == "oblique" else _no_warning():
+        approx, report = transport(plane_r, [plate])
+    estimate = report.elements[0].diagnostics["radial_error_estimate"]
+    kappa = np.hypot(*_kappa(cart))
+    effective = _interpolated_ratio(radial, approx.samples, plane_r.samples, kappa)
+    predicted = effective * plane_c.samples[:, :1, :]
+    weights = np.abs(plane_c.samples[:, :1, :]) ** 2
+    measured = math.sqrt(
+        np.sum(np.abs(exact.samples - predicted) ** 2) / np.sum(weights)
+    )
+    # The estimate is the exact spectral L2 error of the approximation; the
+    # measured value adds the Cartesian discretisation and the spline (~1e-7).
+    assert measured == pytest.approx(estimate, rel=0.1, abs=2e-7)
+
+
+def _kappa(space: FreeGrid):
+    return (0.0 - np.tile(space.k_x, space.n_y), 0.0 - np.repeat(space.k_y, space.n_x))
+
+
+class _no_warning:  # noqa: N801 - used as a context manager like pytest.warns
+    def __enter__(self):
+        import warnings  # noqa: PLC0415
+
+        self._catch = warnings.catch_warnings()
+        self._catch.__enter__()
+        warnings.simplefilter("error", RadialPlateWarning)
+        return self
+
+    def __exit__(self, *args):
+        return self._catch.__exit__(*args)
+
+
+def test_tilted_plate_refused_on_a_radial_plane():
+    plane = _plane(RadialGrid(500e-6, 32))
+    plate = LinearPlate(
+        SpatialMedium(material=BK7), 1e-3, AIR, "reflectionless", tilt=("y", 0.1)
+    )
+    from solprop.exceptions import CouplingError  # noqa: PLC0415
+
+    with pytest.raises(CouplingError, match="radial"):
+        transport(plane, [plate])
+
+
+def test_fresnel_plate_reports_its_loss():
+    """The Fresnel plate's specified loss is the faces' reflection: 1 - T^2 at normal
+    incidence, T = 4 n / (1 + n)^2, closing the ledger."""
+    space = FreeGrid(400e-6, 16, 400e-6, 16)
+    plane = _plane(space)
+    glass = SpatialMedium(material=BK7)
+    _, report = transport(plane, [LinearPlate(glass, 1e-3, AIR, "fresnel")])
+    element = report.elements[0]
+    n = _index(BK7, OMEGA)
+    t = 4 * n / (1 + n) ** 2
+    assert element.energy_out / element.energy_in == pytest.approx(t**2, rel=2e-3)
+    assert abs(element.approximation_error) < 1e-4 * element.energy_in

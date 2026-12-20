@@ -1,0 +1,512 @@
+# SPDX-FileCopyrightText: 2026 John C. Travers and contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+r"""A linear plate as a ``transport`` element (SEP 62 section 4.7).
+
+:class:`LinearPlate` applies the per-plane-wave Jones matrix of
+:func:`solprop.crystal.plate.plate_transfer` to a Cartesian plane, column by column
+and bin by bin, and on a radial plane the azimuthal approximation of SEP 62 section
+4.7 for an untilted plate. The physical ``kappa`` of a stored column is
+``-k^(s)``; ``J`` is applied to the internal spectrum as its elementwise conjugate.
+
+**The plate is thin in the plane's path.** ``J`` compares the field with the plate to
+the field without it, at the same downstream position: the plate replaces the
+outside medium over its own thickness. The output plane is therefore the input
+plane, at the same ``z``; the plate's geometric extent belongs to the free-space
+distances around it.
+
+**The affine phase.** The phase ``phi_0 + omega tau_0`` of the declared reference
+(the slow or fast branch at the central column, or a stated group delay) is removed
+from the whole field and reported as ``phase_removed`` and ``delay_removed``, which
+:func:`solprop.coupling.transport` adds to the plane's reference.
+
+**The displacement (Q3).** ``displacement="window"`` leaves the beam's lateral shift
+in the field. ``"origin"`` removes the reference branch's shift at the carrier,
+``Delta = -grad_kappa arg J`` at ``kappa = 0``, as the linear phase
+``exp(+i kappa . Delta)``, and reports it as ``origin_shift_x``/``_y`` (m, the plane's
+own axes), which ``transport`` adds to the plane's origin.
+"""
+
+import math
+import warnings
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+from jaxtyping import Float
+
+from solprop import fourier
+from solprop.constants import C
+from solprop.coupling.elements import (
+    ElementResult,
+    SpatialState,
+    _band,
+    _Extras,
+    _flux,
+    _measure,
+    _report,
+    _same_medium,
+)
+from solprop.crystal.face import FaceModel
+from solprop.crystal.medium import CrystalMedium, CrystalOrientation
+from solprop.crystal.plate import (
+    PlateTransfer,
+    eigen_axes,
+    plate_transfer,
+    tilt_rotation,
+)
+from solprop.exceptions import CouplingError, SolpropWarning
+from solprop.grid import FreeGrid, RadialGrid
+from solprop.spatial import SpatialMedium
+
+__all__ = ["LinearPlate", "RadialPlateWarning"]
+
+_STEP = 1e-5
+"""Relative step of the central differences in frequency and in kappa / k."""
+_CHUNK = 2**16
+"""Samples per chunk of the plate's solve."""
+
+
+class RadialPlateWarning(SolpropWarning):
+    """A plate on a radial plane drops more than the stated field error."""
+
+
+Tilt = tuple[Literal["x", "y"] | tuple[float, float], float]
+
+
+def _axis(axis: Literal["x", "y"] | tuple[float, float]) -> tuple[float, float]:
+    if axis == "x":
+        return (1.0, 0.0)
+    if axis == "y":
+        return (0.0, 1.0)
+    return (float(axis[0]), float(axis[1]))
+
+
+def _sample_weights(state: SpatialState) -> Float[np.ndarray, "n_modes n_omega"]:
+    """Return each sample's energy per unit ``sum_p |X|^2``, J (SEP 34 measure)."""
+    flux = _flux(state)
+    grid = state.grid
+    weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)
+    out = np.empty((state.space.n_columns, grid.n_omega))
+    for columns in flux.chunks():
+        out[columns] = weights * np.real(flux.admittance(columns))
+    return flux.energy_scale * state.space.spectral_weights[:, None] * out
+
+
+@dataclass(frozen=True, eq=False)
+class LinearPlate:
+    """A plate of a crystal or an isotropic medium between two equal media.
+
+    Attributes
+    ----------
+    medium : CrystalMedium or SpatialMedium
+        The plate's material: a crystal (its χ⁽²⁾ is ignored) or a homogeneous
+        lossless isotropic medium.
+    thickness : float
+        ``d`` in m, along the plate's normal; positive.
+    outside : SpatialMedium
+        The medium on both sides; must be the plane's.
+    face : {"reflectionless", "fresnel"}
+        The faces' model.
+    orientation : CrystalOrientation or None
+        A crystal's orientation in the plate frame (whose z is the normal); required
+        for a crystal, refused for an isotropic plate.
+    tilt : tuple or None
+        ``(axis, angle)``: the axis ``"x"``, ``"y"`` or a transverse ``(x, y)``
+        direction of the beam frame, and the angle in rad. None is untilted.
+    reference : {"slow", "fast"} or float
+        Whose affine phase moves into the plane's reference: a branch at the
+        central column, or a stated group delay in s (no phase).
+    displacement : {"window", "origin"}
+        Where the lateral displacement is held (Q3).
+    warning_level : float
+        The estimated rms relative field error above which a radial plane warns.
+    azimuths : int
+        Azimuths per ring of the radial approximation.
+    separation_margin, cutoff_fraction : float
+        SEP 8's mask thresholds for the plate's branch solve.
+    content_floor : float
+        On a Cartesian plane, the relative sample energy below which a sample is
+        not solved but removed and reported (section 6.8's content mask). The
+        default 0 solves every sample that holds any field, which is exact.
+    """
+
+    medium: CrystalMedium | SpatialMedium
+    thickness: float
+    outside: SpatialMedium
+    face: FaceModel
+    orientation: CrystalOrientation | None = None
+    tilt: Tilt | None = None
+    reference: Literal["slow", "fast"] | float = "slow"
+    displacement: Literal["window", "origin"] = "window"
+    warning_level: float = 1e-3
+    azimuths: int = 16
+    separation_margin: float = 1e-3
+    cutoff_fraction: float = 0.05
+    content_floor: float = 0.0
+
+    # ----------------------------------------------------------------- set-up
+
+    def _rotation(self) -> Float[np.ndarray, "3 3"]:
+        if self.tilt is None or self.tilt[1] == 0.0:
+            return np.eye(3)
+        return tilt_rotation(_axis(self.tilt[0]), float(self.tilt[1]))
+
+    def _validate(self, state: SpatialState) -> None:
+        if not (math.isfinite(self.thickness) and self.thickness > 0.0):
+            msg = f"a plate's thickness is positive, got {self.thickness!r}"
+            raise CouplingError(msg)
+        if self.face not in ("reflectionless", "fresnel"):
+            msg = f"face is 'reflectionless' or 'fresnel', got {self.face!r}"
+            raise CouplingError(msg)
+        if not _same_medium(state.medium, self.outside, state.grid):
+            msg = "the plate's outside medium is not the plane's"
+            raise CouplingError(msg)
+        if isinstance(self.medium, CrystalMedium) != (self.orientation is not None):
+            msg = "a crystal plate needs its orientation; an isotropic plate takes none"
+            raise CouplingError(msg)
+        tilted = self.tilt is not None and self.tilt[1] != 0.0
+        if isinstance(state.space, RadialGrid) and tilted:
+            msg = (
+                "a tilted plate on a radial plane is refused: its common lateral "
+                "displacement alone moves the beam off the axis"
+            )
+            raise CouplingError(msg)
+
+    def _transfer(  # noqa: PLR0917 - the solve's full statement
+        self,
+        omega: np.ndarray,
+        kappa_x: np.ndarray,
+        kappa_y: np.ndarray,
+        n_a: np.ndarray,
+        inside: np.ndarray,
+        rotation: np.ndarray,
+    ) -> PlateTransfer:
+        """Solve the plate on samples; `inside` is a permittivity or an index."""
+        common = {
+            "outside_index": n_a,
+            "thickness": self.thickness,
+            "rotation": rotation,
+            "model": self.face,
+            "separation_margin": self.separation_margin,
+            "cutoff_fraction": self.cutoff_fraction,
+        }
+        if isinstance(self.medium, CrystalMedium):
+            return plate_transfer(
+                omega, kappa_x, kappa_y, permittivity=inside, **common
+            )
+        return plate_transfer(omega, kappa_x, kappa_y, inside_index=inside, **common)
+
+    def _inside(self, omega: np.ndarray) -> np.ndarray:
+        """Return the plate's permittivity in the plate frame, or its index."""
+        if isinstance(self.medium, CrystalMedium):
+            assert self.orientation is not None
+            return self.medium.permittivity_lab(omega, self.orientation)
+        index = self.medium.index(omega)
+        if np.any(np.abs(np.imag(index)) > 1e-12 * np.abs(np.real(index))):
+            msg = "the prototype plate takes a lossless isotropic medium"
+            raise CouplingError(msg)
+        return np.real(index)
+
+    def _central(
+        self, omega0: float, rotation: np.ndarray
+    ) -> dict[str, float | np.ndarray]:
+        """Return the central column's phases, delays and displacements at the carrier.
+
+        Central differences of ``(K_zj - K_z^a) d`` in frequency and in ``kappa``.
+        """
+        h = _STEP
+        n_a = float(np.real(self.outside.index(np.array([omega0])))[0])
+        k = n_a * omega0 / C
+        omegas = omega0 * np.array([1.0 - h, 1.0, 1.0 + h, 1.0, 1.0, 1.0, 1.0])
+        kx = k * np.array([0.0, 0.0, 0.0, -h, h, 0.0, 0.0])
+        ky = k * np.array([0.0, 0.0, 0.0, 0.0, 0.0, -h, h])
+        n_out = np.real(self.outside.index(omegas))
+        transfer = self._transfer(omegas, kx, ky, n_out, self._inside(omegas), rotation)
+        if not np.all(transfer.live):
+            msg = "the plate does not propagate its central column at the carrier"
+            raise CouplingError(msg)
+        phase = transfer.phase  # (7, 2)
+        delays = (phase[2] - phase[0]) / (2 * h * omega0)
+        shift_x = -(phase[4] - phase[3]) / (2 * h * k)
+        shift_y = -(phase[6] - phase[5]) / (2 * h * k)
+        # The replaced outside path's own axial wavenumber, for the round trip.
+        normal = rotation[:, 2]
+        kz_a = n_out[:3] * omegas[:3] / C * normal[2]
+        outside_delay = (kz_a[2] - kz_a[0]) * self.thickness / (2 * h * omega0)
+        return {
+            "phase": phase[1],
+            "delays": delays,
+            "shift_x": shift_x,
+            "shift_y": shift_y,
+            "round_trip": 2 * (delays + outside_delay),
+            "axes": transfer.axes[1],
+        }
+
+    def _affine(
+        self, central: dict[str, float | np.ndarray], omega0: float
+    ) -> tuple[float, float, float, float]:
+        """Return ``phi_0``, ``tau_0`` and the origin shift removed."""
+        branch = 1 if self.reference == "fast" else 0
+        if isinstance(self.reference, float | int) and not isinstance(
+            self.reference, bool
+        ):
+            tau, phi = float(self.reference), 0.0
+            branch = 0
+        else:
+            tau = float(np.asarray(central["delays"])[branch])
+            phi = float(np.asarray(central["phase"])[branch]) - omega0 * tau
+        shift = (0.0, 0.0)
+        if self.displacement == "origin":
+            shift = (
+                float(np.asarray(central["shift_x"])[branch]),
+                float(np.asarray(central["shift_y"])[branch]),
+            )
+        return phi, tau, shift[0], shift[1]
+
+    # ----------------------------------------------------------------- apply
+
+    def apply(self, state: SpatialState) -> ElementResult:
+        """Apply the plate to a plane.
+
+        Parameters
+        ----------
+        state : SpatialState
+            The input plane, in `outside`.
+
+        Returns
+        -------
+        ElementResult
+            The output plane (same position) and the report.
+
+        Raises
+        ------
+        CouplingError
+            If the plate is invalid, not in the plane's medium, or tilted on a
+            radial plane, or its central column does not propagate.
+        """
+        self._validate(state)
+        grid = state.grid
+        band = _band(grid)
+        omega = np.asarray(grid.omega)[band]
+        rotation = self._rotation()
+        central = self._central(float(grid.omega0), rotation)
+        phi, tau, shift_x, shift_y = self._affine(central, float(grid.omega0))
+        n_a = np.real(self.outside.index(omega))
+        weights = _sample_weights(state)
+        spectrum = state.spectrum
+        if state.n_pol == 1:
+            spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
+        affine = np.exp(-1j * (phi + omega * tau))
+        diagnostics: dict[str, float] = {}
+        if isinstance(state.space, FreeGrid):
+            out, lost, dead, diagnostics = self._cartesian(
+                state.space,
+                spectrum,
+                weights,
+                band,
+                omega,
+                n_a,
+                rotation,
+                affine,
+                (shift_x, shift_y),
+            )
+        else:
+            out, lost, dead, diagnostics = self._radial(
+                state.space,
+                spectrum,
+                weights,
+                band,
+                omega,
+                n_a,
+                self._inside(omega),
+                central,
+                affine,
+            )
+        after = state.with_spectrum(out)
+        delays = np.asarray(central["delays"])
+        diagnostics |= {
+            "delay_removed": tau,
+            "phase_removed": phi,
+            "group_delay_slow": float(delays[0]),
+            "group_delay_fast": float(delays[1]),
+            "displacement_slow_x": float(np.asarray(central["shift_x"])[0]),
+            "displacement_slow_y": float(np.asarray(central["shift_y"])[0]),
+            "displacement_fast_x": float(np.asarray(central["shift_x"])[1]),
+            "displacement_fast_y": float(np.asarray(central["shift_y"])[1]),
+            "round_trip_delay_slow": float(np.asarray(central["round_trip"])[0]),
+            "round_trip_delay_fast": float(np.asarray(central["round_trip"])[1]),
+            "origin_shift_x": shift_x,
+            "origin_shift_y": shift_y,
+        }
+        name = "isotropic" if isinstance(self.medium, SpatialMedium) else "crystal"
+        tilt = 0.0 if self.tilt is None else float(self.tilt[1])
+        report = _report(
+            f"LinearPlate({name}, d={self.thickness:g} m, tilt={tilt:g} rad, "
+            f"{self.face})",
+            _measure(state, _flux(state)),
+            _measure(after, _flux(after)),
+            specified_loss=lost,
+            removed=dead,
+            extras=_Extras(diagnostics=diagnostics),
+        )
+        return ElementResult(after, report)
+
+    def _cartesian(  # noqa: PLR0917 - one pass over the samples
+        self,
+        space: FreeGrid,
+        spectrum: np.ndarray,
+        weights: np.ndarray,
+        band: np.ndarray,
+        omega: np.ndarray,
+        n_a: np.ndarray,
+        rotation: np.ndarray,
+        affine: np.ndarray,
+        shift: tuple[float, float],
+    ) -> tuple[np.ndarray, float, float, dict[str, float]]:
+        """Apply the exact per-sample transfer on the occupied samples.
+
+        A sample is solved when its energy exceeds `content_floor` times the
+        largest sample's (exactly zero samples are never solved); the others are
+        set to zero and their energy reported as removed.
+
+        - Returns: the spectrum, the Fresnel loss, the removed energy, diagnostics.
+        """
+        kappa_x = 0.0 - np.tile(space.k_x, space.n_y)
+        kappa_y = 0.0 - np.repeat(space.k_y, space.n_x)
+        optics_all = np.conj(spectrum[:, :, band])  # (n_c, 2, n_band)
+        energy = weights[:, band] * np.sum(np.abs(optics_all) ** 2, axis=1)
+        keep = energy > self.content_floor * float(np.max(energy, initial=0.0))
+        dead = float(np.sum(energy[~keep]))
+        columns, bins = np.nonzero(keep)
+        used_bins = np.unique(bins)
+        inside_used = self._inside(omega[used_bins])
+        position = np.full(omega.size, -1)
+        position[used_bins] = np.arange(used_bins.size)
+        result = np.zeros_like(optics_all)
+        lost = 0.0
+        for start in range(0, columns.size, _CHUNK):
+            c = columns[start : start + _CHUNK]
+            w = bins[start : start + _CHUNK]
+            kx, ky = kappa_x[c], kappa_y[c]
+            transfer = self._transfer(
+                omega[w], kx, ky, n_a[w], inside_used[position[w]], rotation
+            )
+            linear = np.exp(1j * (kx * shift[0] + ky * shift[1]))
+            jones = transfer.jones * (affine[w] * linear)[:, None, None]
+            optics = optics_all[c, :, w]  # (n_s, 2)
+            result[c, :, w] = np.einsum("sij,sj->si", jones, optics)
+            dead += float(np.sum(energy[c, w][~transfer.live]))
+            if self.face == "fresnel":
+                b = np.einsum("sij,sj->si", transfer.forward, optics)
+                kept = np.einsum("sij,sj->si", transfer.middle, b)
+                norm = np.sum(np.abs(b) ** 2, axis=-1)
+                safe = np.where(norm > 0, norm, 1.0)
+                share = np.where(
+                    norm > 0, 1.0 - np.sum(np.abs(kept) ** 2, -1) / safe, 0.0
+                )
+                lost += float(np.sum((share * energy[c, w])[transfer.live]))
+        out = np.zeros_like(spectrum)
+        out[:, :, band] = np.conj(result)
+        diagnostics = {
+            "solved_samples": float(columns.size),
+            "solved_share": float(columns.size / max(keep.size, 1)),
+        }
+        return out, lost, dead, diagnostics
+
+    def _radial(  # noqa: PLR0917 - the approximation, its estimate
+        self,
+        space: RadialGrid,
+        spectrum: np.ndarray,
+        weights: np.ndarray,
+        band: np.ndarray,
+        omega: np.ndarray,
+        n_a: np.ndarray,
+        inside: np.ndarray,
+        central: dict[str, float | np.ndarray],
+        affine: np.ndarray,
+    ) -> tuple[np.ndarray, float, float, dict[str, float]]:
+        """Apply approximation C; return spectrum, loss, removed energy, notes."""
+        axes = eigen_axes(np.asarray(central["axes"]))
+        count = int(self.azimuths)
+        phis = 2 * np.pi * np.arange(count) / count
+        rings = np.asarray(space.k_r)
+        out = np.zeros_like(spectrum)
+        n_band = omega.size
+        step = max(1, _CHUNK // max(n_band * count, 1))
+        error_sq = 0.0
+        norm_sq = 0.0
+        kappa_sq = 0.0
+        lost = 0.0
+        dead = 0.0
+        for start in range(0, rings.size, step):
+            cols = slice(start, min(start + step, rings.size))
+            kr = rings[cols, None, None]
+            kx = kr * np.cos(phis)[None, :, None]
+            ky = kr * np.sin(phis)[None, :, None]
+            transfer = self._transfer(
+                omega[None, None, :],
+                kx,
+                ky,
+                n_a[None, None, :],
+                inside[None, None, ...],
+                np.eye(3),
+            )
+            jones = transfer.jones  # (nr, M, n_band, 2, 2)
+            eigen = np.einsum("ia,rmwij,jb->rmwab", axes, jones, axes)
+            diagonal = np.stack([eigen[..., 0, 0], eigen[..., 1, 1]], axis=-1)
+            first = diagonal[:, :1]
+            safe = np.where(np.abs(first) > 0, first, 1.0)
+            relative = np.angle(diagonal * np.conj(safe))
+            mean = np.mean(np.abs(diagonal), axis=1) * np.exp(
+                1j * (np.angle(safe[:, 0]) + np.mean(relative, axis=1))
+            )  # (nr, n_band, 2)
+            approx = np.einsum("ia,rwa,ja->rwij", axes, mean, axes)
+            live = np.all(transfer.live, axis=1)  # (nr, n_band)
+            approx = np.where(live[..., None, None], approx, 0.0)
+            optics = np.conj(spectrum[cols][:, :, band])  # (nr, 2, n_band)
+            field = np.einsum(
+                "rwij,rjw->riw", approx * affine[None, :, None, None], optics
+            )
+            block = out[cols]
+            block[:, :, band] = np.conj(field)
+            out[cols] = block
+            energy_w = weights[cols][:, band]
+            power = np.sum(np.abs(optics) ** 2, axis=1)
+            dead += float(np.sum((energy_w * power)[~live]))
+            residual = np.einsum("rmwij,rjw->rmwi", jones - approx[:, None], optics)
+            error_sq += float(
+                np.sum(energy_w * np.mean(np.sum(np.abs(residual) ** 2, -1), axis=1))
+            )
+            norm_sq += float(np.sum(energy_w * power))
+            kappa_sq += float(np.sum(energy_w * power * kr[:, 0] ** 2))
+            if self.face == "fresnel":
+                kept = np.einsum("rwij,rjw->rwi", approx, optics)
+                lost += float(
+                    np.sum(energy_w * (power - np.sum(np.abs(kept) ** 2, -1)))
+                )
+        estimate = math.sqrt(error_sq / norm_sq) if norm_sq > 0 else 0.0
+        rms_kappa = math.sqrt(kappa_sq / norm_sq / 2) if norm_sq > 0 else 0.0
+        walk = [
+            math.hypot(
+                float(np.asarray(central["shift_x"])[j]),
+                float(np.asarray(central["shift_y"])[j]),
+            )
+            * rms_kappa
+            for j in (0, 1)
+        ]
+        if estimate > self.warning_level:
+            msg = (
+                f"the radial plate approximation drops an estimated rms relative field "
+                f"error of {estimate:.3e} (walk-off over the beam radius "
+                f"{max(walk):.3e}), above {self.warning_level:g}: use a Cartesian plane"
+            )
+            warnings.warn(msg, RadialPlateWarning, stacklevel=4)
+        diagnostics = {
+            "radial_error_estimate": estimate,
+            "walkoff_over_radius_slow": walk[0],
+            "walkoff_over_radius_fast": walk[1],
+            "radial_axis_angle": float(math.atan2(axes[1, 0], axes[0, 0])),
+        }
+        return out, lost, dead, diagnostics
