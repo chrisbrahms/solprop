@@ -76,6 +76,7 @@ __all__ = [
     "Mirror",
     "PlanarInterface",
     "PolarisationTransform",
+    "Recentre",
     "ScreenCertificate",
     "SpatialState",
     "SpectralCalibration",
@@ -138,6 +139,13 @@ class SpatialState:
         Right-handed orthonormal local frame in laboratory coordinates, shape
         ``(3, 3)``: the rows are the transverse x and y axes and the forward
         propagation direction. Default: the identity. Stored as a read-only copy.
+    held : tuple of float
+        The transverse displacement ``(h_x, h_y)`` held out of the field, m, along
+        the frame's x and y axes (:class:`~solprop.coupling.PlaneGeometry`'s
+        ``held``): the beam's lateral position is the path axis plus `held` plus its
+        position in the window. An element that moves the beam's storage between
+        the field and `held` (a plate's ``displacement="origin"``) leaves the beam
+        where it is; one that clears it (:class:`Recentre`) moves the beam.
 
     Raises
     ------
@@ -151,6 +159,7 @@ class SpatialState:
     spectrum: Complex[np.ndarray, "n_modes n_pol n_omega"]
     medium: SpatialMedium
     frame: Float[np.ndarray, "3 3"] = field(default_factory=lambda: np.eye(3))
+    held: tuple[float, float] = (0.0, 0.0)
 
     def __post_init__(self) -> None:
         """Validate and freeze the representation, the spectrum and the frame."""
@@ -189,6 +198,11 @@ class SpatialState:
             )
             raise CouplingError(msg)
         frame = _unit_frame(self.frame)
+        held = tuple(float(one) for one in self.held)
+        if len(held) != 2 or not all(math.isfinite(one) for one in held):
+            msg = f"a spatial state's held shift is two finite lengths: {self.held!r}"
+            raise CouplingError(msg)
+        object.__setattr__(self, "held", held)
         spectrum.setflags(write=False)
         object.__setattr__(self, "spectrum", spectrum)
         object.__setattr__(self, "frame", frame)
@@ -208,6 +222,7 @@ class SpatialState:
         space: RadialGrid | FreeGrid | None = None,
         medium: SpatialMedium | None = None,
         frame: Float[np.ndarray, "3 3"] | None = None,
+        held: tuple[float, float] | None = None,
     ) -> "SpatialState":
         """Return a state with a new spectrum and, optionally, new plane data.
 
@@ -221,6 +236,8 @@ class SpatialState:
             New medium; None keeps this one.
         frame : numpy.ndarray or None, optional
             New local frame, shape ``(3, 3)``; None keeps this one.
+        held : tuple of float or None, optional
+            New held shift, m, in the (new) frame's axes; None keeps this one.
 
         Returns
         -------
@@ -233,6 +250,7 @@ class SpatialState:
             spectrum,
             self.medium if medium is None else medium,
             self.frame if frame is None else frame,
+            self.held if held is None else held,
         )
 
 
@@ -1483,6 +1501,118 @@ class Alignment:
         return ElementResult(moved, report)
 
 
+def _centroid(state: SpatialState) -> tuple[float, float]:
+    """Return the energy centroid of a Cartesian state in its window, m.
+
+    The reference-measure content of each node (index-weighted, summed over the
+    components and the bins), as :func:`_edge_share` reads it; ``(0, 0)`` for a
+    zero field.
+    """
+    index = np.real(_index(state.medium, state.grid))
+    content = _node_content(
+        state.space, state.grid, index, _to_field(state.space, state.spectrum)
+    )
+    total = float(np.sum(content))
+    if total == 0:
+        return 0.0, 0.0
+    x, y = _nodes(state.space)
+    return float(content @ x) / total, float(content @ y) / total
+
+
+@dataclass(frozen=True, eq=False)
+class Recentre:
+    """An ideal realignment: the beam moved rigidly onto the path axis.
+
+    The field is translated by minus its energy centroid in the window, exactly in
+    the periodic DFT representation (as :class:`Alignment`'s displacement), and the
+    held shift is cleared, so the beam's energy centroid sits on the plane's path
+    axis whether the shift was held in the window or out of it: the output does not
+    depend on how the input was stored. This is a physical move, of
+    ``-(held + centroid)``, reported as ``recentred_x``/``_y`` (m, the plane's own
+    axes), beside its two parts: ``window_shift_x``/``_y`` (the field's
+    translation) and ``held_cleared_x``/``_y``.
+
+    A radial plane holds a centred beam by construction: there the element is the
+    identity, and a nonzero held shift is refused. A line plane (uniform in y) is
+    moved in x only.
+    """
+
+    def apply(self, state: SpatialState) -> ElementResult:
+        """Move the beam onto the path axis.
+
+        Parameters
+        ----------
+        state : SpatialState
+            The input plane.
+
+        Returns
+        -------
+        ElementResult
+            The recentred plane, its held shift zero, and the report.
+
+        Raises
+        ------
+        CouplingError
+            If a radial plane holds a nonzero shift.
+        """
+        flux = _flux(state)
+        measured = _measure(state, flux)
+        held = state.held
+        if isinstance(state.space, RadialGrid):
+            if held != (0.0, 0.0):
+                msg = (
+                    f"a radial plane holds a shift of {held} m that a radially "
+                    "symmetric field cannot take back: use a Cartesian FreeGrid"
+                )
+                raise CouplingError(msg)
+            names = (
+                "recentred_x",
+                "recentred_y",
+                "window_shift_x",
+                "window_shift_y",
+                "held_cleared_x",
+                "held_cleared_y",
+            )
+            diagnostics: dict[str, float] = dict.fromkeys(names, 0.0)
+            return ElementResult(
+                state,
+                _report(
+                    "Recentre(radial: centred)",
+                    measured,
+                    measured,
+                    extras=_Extras(diagnostics=diagnostics),
+                ),
+            )
+        space = state.space
+        x, y = _centroid(state)
+        line = isinstance(space, LineGrid)
+        if line:
+            y = 0.0
+        shift = np.exp(
+            1j
+            * (np.tile(space.k_x, space.n_y) * x + np.repeat(space.k_y, space.n_x) * y)
+        )
+        moved = state.with_spectrum(
+            shift[:, None, None] * state.spectrum, held=(0.0, 0.0)
+        )
+        held_y = 0.0 if line else held[1]
+        diagnostics = {
+            "recentred_x": -(held[0] + x),
+            "recentred_y": -(held_y + y),
+            "window_shift_x": -x,
+            "window_shift_y": -y,
+            "held_cleared_x": held[0],
+            "held_cleared_y": held_y,
+        }
+        report = _report(
+            f"Recentre(moved by ({-(held[0] + x):.6e}, {-(held_y + y):.6e}) m)",
+            measured,
+            _measure(moved, flux),
+            extras=_Extras(diagnostics=diagnostics),
+        )
+        return ElementResult(moved, report)
+
+
 # --------------------------------------------------------------------- uniform maps
 
 
@@ -1733,8 +1863,8 @@ class Mirror:
         jones = np.einsum("ba,kbc,cd->kad", rotation, diagonal, rotation)
         _check_passive_jones(jones, "Mirror")
         spectrum = _apply_jones(state, jones)
+        image = rotation.T @ np.diag([-1.0, 1.0]) @ rotation
         if isinstance(state.space, FreeGrid):
-            image = rotation.T @ np.diag([-1.0, 1.0]) @ rotation
             spectrum = _mirror_image(state.space, spectrum, image)
         new_frame = np.array(
             [
@@ -1743,7 +1873,11 @@ class Mirror:
                 outgoing,
             ]
         )
-        after = state.with_spectrum(spectrum, frame=new_frame)
+        # A held shift is a window position: it is imaged as the pattern is.
+        held = image @ np.asarray(state.held)
+        after = state.with_spectrum(
+            spectrum, frame=new_frame, held=(float(held[0]), float(held[1]))
+        )
         return _uniform_result(
             state,
             after,

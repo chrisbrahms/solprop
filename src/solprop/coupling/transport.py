@@ -193,7 +193,9 @@ def _state(plane: FieldPlane) -> SpatialState:
     geometry = plane.geometry
     frame = np.array([geometry.x_axis, geometry.y_axis, geometry.normal])
     internal = spectrum_to_internal(plane.samples, kind=plane.grid.kind)
-    return SpatialState(plane.grid, space, internal, plane.medium, frame)
+    return SpatialState(
+        plane.grid, space, internal, plane.medium, frame, plane.geometry.held
+    )
 
 
 def _sequence(
@@ -279,9 +281,13 @@ def _geometry(
     Without a declaration the plane moves forward by every gap's distance and every
     plate's ``axial_advance`` along its current normal and keeps its origin
     otherwise; a gap leaves it away from any declared jump (no side); its axes are
-    the state's frame, turned by any mirror.
+    the state's frame, turned by any mirror. The path origin never moves sideways:
+    a transverse displacement held out of the field (SEP 62 Q3) is the state's
+    ``held``, carried to the output as the geometry's ``held``, also into a declared
+    geometry (which declares the path, not how the field is stored).
 
-    - ``state``: the output state, whose frame holds the output axes.
+    - ``state``: the output state, whose frame holds the output axes and whose
+      ``held`` is the output's held shift.
     - ``declared``: the caller's output geometry, checked against the output axes.
     """
     row_normal, row_x = state.frame[2], state.frame[0]
@@ -298,35 +304,19 @@ def _geometry(
                 f"{normal} and x axis {x_axis}"
             )
             raise CouplingError(msg)
-        return declared
+        if declared.held == state.held:
+            return declared
+        return dataclasses.replace(declared, held=state.held)
     geometry = plane.geometry
     z = geometry.z
     origin = np.array(geometry.origin)
     side: FluxSide | None = geometry.side
     direction = np.array(geometry.normal)
-    x_axis_in = np.array(geometry.x_axis)
-    y_axis_in = np.array(geometry.y_axis)
-    mirrored = False
-    shifts = {
-        report.position: (
-            float(report.diagnostics.get("origin_shift_x", 0.0)),
-            float(report.diagnostics.get("origin_shift_y", 0.0)),
-        )
-        for report in reports
-    }
     advances = {
         report.position: float(report.diagnostics.get("axial_advance", 0.0))
         for report in reports
     }
     for position, item in enumerate(elements):
-        shift = shifts.get(position, (0.0, 0.0))
-        if shift != (0.0, 0.0):
-            # A plate's lateral displacement held in the origin (SEP 62 Q3), in
-            # the plane's own axes; the prototype tracks them only before a mirror.
-            if mirrored:
-                msg = "an origin shift after a mirror is not tracked by this prototype"
-                raise CouplingError(msg)
-            origin = origin + shift[0] * x_axis_in + shift[1] * y_axis_in
         advance = advances.get(position, 0.0)
         if advance != 0.0:
             # A plate is face to face (SEP 62 section 4.7): its output plane lies
@@ -341,13 +331,13 @@ def _geometry(
         elif isinstance(item, Mirror):
             outgoing = np.asarray(item.outgoing, dtype=float)
             direction = outgoing / np.linalg.norm(outgoing)
-            mirrored = True
     return PlaneGeometry(
         z,
         side,
         (float(origin[0]), float(origin[1]), float(origin[2])),
         normal,
         x_axis,
+        state.held,
     )
 
 

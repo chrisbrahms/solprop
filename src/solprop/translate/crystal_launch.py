@@ -127,7 +127,14 @@ from jaxtyping import Bool, Complex, Float, Int
 
 from solprop import fourier
 from solprop.constants import EPS0, C
-from solprop.coupling.plane import PlaneBasis, PlaneReference, lattice_identity
+from solprop.coupling.elements import SpatialState, _edge_share
+from solprop.coupling.plane import (
+    FieldPlane,
+    PlaneBasis,
+    PlaneGeometry,
+    PlaneReference,
+    lattice_identity,
+)
 from solprop.crystal.frame import CrystalFrame, frame_group_delay
 from solprop.crystal.labels import BranchLabel, label_rule, root_of_label
 from solprop.crystal.launch import (
@@ -171,6 +178,23 @@ from solprop.translate.crystal_face import (
     transverse_to_sp,
 )
 from solprop.translate.masks import build_masks
+
+_AXIS_TOLERANCE: Final = 1e-12
+"""Agreement required between two plane members' normals and x axes."""
+
+_AXIAL_TOLERANCE: Final = 1e-9
+"""The largest distance along the normal between two plane members' path origins, m.
+
+Far below anything a beam's diffraction resolves (a free-space step of 1 nm moves the
+phase of a column by at most ``k dz``, about 8e-3 rad at 800 nm, and its diffraction
+by ``q^2 dz / 2k``, far less), and far above the rounding of laboratory coordinates
+of order a metre (about 1e-16 m): two members on the same plane pass, a member a
+free-space gap away is refused.
+"""
+
+_EDGE_TOLERANCE: Final = 1e-4
+"""The share of a translated plane member allowed in the window's outer band:
+:class:`~solprop.coupling.FreeSpace`'s default ``edge_tolerance``."""
 
 __all__ = [
     "ExternalAccount",
@@ -406,6 +430,7 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
     removed, condition = 0.0, 1.0
     accounts: list[ExternalAccount] = []
     origin: PlaneReference | None = None
+    run_axis = _plane_axis(launch)
     bins = np.arange(grid.n_omega)
     for member in launch.members:
         if member.plane is not None:
@@ -420,6 +445,7 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
                 box=box,
                 budget=budget,
                 origin=origin,
+                axis=cast("PlaneGeometry", run_axis),
             )
             removed = max(removed, share)
             accounts.append(account)
@@ -584,11 +610,15 @@ def _from_plane(
     box: Bool[np.ndarray, " n_modes"],
     budget: float,
     origin: PlaneReference,
+    axis: PlaneGeometry,
 ) -> tuple[Complex[np.ndarray, "n_modes 2 n_omega"], float, ExternalAccount]:
     """Realise a member launched from a field plane: used as given, never rescaled.
 
     The plane's samples are re-referenced to `origin` (the identity for the first
-    plane member), read as equal-flux s/p in the plane's medium, zeroed where the
+    plane member), moved to their laboratory position on the run's transverse axis
+    `axis` (:func:`_lateral`: exact in the periodic DFT representation; refused when
+    the move carries the field into the window's outer band), read as equal-flux
+    s/p in the plane's medium, zeroed where the
     crystal's mask or the medium cannot carry them (the share judged against the
     budget, as for every member), and carried through the face. The product box does
     not apply: the plane is a state another run held (SEP 62 section 4.8).
@@ -602,6 +632,8 @@ def _from_plane(
     field = fourier.spectrum_to_internal(
         np.asarray(plane.samples) * shift[None, None, :], kind=grid.kind
     )
+    move = _lateral(plane.geometry, axis, space)
+    field = _translated(field, move, grid, space, plane)
     index = outside_index(outside, grid)
     maps = crystal_face_maps(outside, tables, grid, space, launched.model)
     # Not the product box: a run's state fills columns beyond the box as it
@@ -620,6 +652,122 @@ def _from_plane(
     transmitted = float(np.sum(equal_flux_energy(amplitudes, grid, space)))
     account = ExternalAccount(before, transmitted, before - transmitted, scalar)
     return amplitudes, share, account
+
+
+def _plane_axis(launch: CrystalLaunch) -> PlaneGeometry | None:
+    """Return the run's transverse axis: the first plane member's path, or None.
+
+    The run's window is centred on the first plane member's path axis (its path
+    origin, normal and axes); every plane member is placed on it at its laboratory
+    position, and an external or inside member at its requested position relative
+    to it (SEP 62 Q3, the laboratory frame).
+
+    - Raises: TranslationError if two plane members' normals or axes differ, their
+      path origins lie apart along the normal, or two plane members are combined
+      while a reference is not calibrated in both phase and delay (their relative
+      phase and delay would then be unknown).
+    """
+    planes = [member.plane.plane for member in launch.members if member.plane]
+    if not planes:
+        return None
+    axis = planes[0].geometry
+    for plane in planes[1:]:
+        geometry = plane.geometry
+        if not (
+            np.allclose(geometry.normal, axis.normal, rtol=0.0, atol=_AXIS_TOLERANCE)
+            and np.allclose(
+                geometry.x_axis, axis.x_axis, rtol=0.0, atol=_AXIS_TOLERANCE
+            )
+        ):
+            msg = (
+                f"a plane member with normal {geometry.normal} and x axis "
+                f"{geometry.x_axis} is launched beside one with normal "
+                f"{axis.normal} and x axis {axis.x_axis}: plane members share "
+                "their axes; turn the plane with a transport first"
+            )
+            raise TranslationError(msg)
+        apart = np.asarray(geometry.origin) - np.asarray(axis.origin)
+        axial = float(apart @ np.asarray(axis.normal))
+        if abs(axial) > _AXIAL_TOLERANCE:
+            msg = (
+                f"a plane member's path origin lies {axial:.3e} m along the normal "
+                f"from the first plane member's (tolerance {_AXIAL_TOLERANCE:g} m): "
+                "plane members are launched on one plane; transport one to the "
+                "other's"
+            )
+            raise TranslationError(msg)
+    if len(planes) > 1:
+        loose = [
+            plane.reference.calibrated
+            for plane in planes
+            if set(plane.reference.calibrated) != {"phase", "delay"}
+        ]
+        if loose:
+            msg = (
+                "two or more plane members are combined, and a plane's reference is "
+                f"calibrated only in {loose[0]}: their relative phase and delay are "
+                "unknown; calibrate the references or launch one plane"
+            )
+            raise TranslationError(msg)
+    return axis
+
+
+def _lateral(
+    geometry: PlaneGeometry, axis: PlaneGeometry, space: PlaneWaveGrid | FreeGrid
+) -> tuple[float, float]:
+    """Return where a plane member's window centre lies on the run's axis, m.
+
+    Its held shift plus the transverse part of its path origin's offset from the
+    run's, both on the run's axes (a plane's axes are the run's: `_plane_axis`). A
+    line holds no y.
+    """
+    apart = np.asarray(geometry.origin) - np.asarray(axis.origin)
+    x = geometry.held[0] + float(apart @ np.asarray(axis.x_axis))
+    y = geometry.held[1] + float(apart @ np.asarray(axis.y_axis))
+    if isinstance(space, LineGrid):
+        y = 0.0
+    return x, y
+
+
+def _translated(
+    field: Complex[np.ndarray, "n_modes 2 n_omega"],
+    move: tuple[float, float],
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+    plane: FieldPlane,
+) -> Complex[np.ndarray, "n_modes 2 n_omega"]:
+    """Translate an internal-convention field by `move` in its window.
+
+    The optics translation ``exp(-i kappa . move)`` is, on the stored axis
+    ``k^(s) = -kappa`` of the conjugate (kernel) convention, ``exp(-i k^(s) .
+    move)``, as :class:`~solprop.coupling.Alignment` applies it.
+
+    - Raises: TranslationError if the move raises the field's share in the
+      window's outer band above :data:`_EDGE_TOLERANCE`.
+    """
+    if move == (0.0, 0.0):
+        return field
+    free = cast("FreeGrid", space)  # _refuse_plane keeps the plane wave out
+    medium = cast("SpatialMedium", plane.medium)
+    before = _edge_share(SpatialState(grid, free, field, medium))
+    factor = np.exp(
+        -1j
+        * (
+            np.tile(free.k_x, free.n_y) * move[0]
+            + np.repeat(free.k_y, free.n_x) * move[1]
+        )
+    )
+    moved = field * factor[:, None, None]
+    after = _edge_share(SpatialState(grid, free, moved, medium))
+    if after > max(_EDGE_TOLERANCE, before):
+        msg = (
+            f"a plane member placed at its laboratory position ({move[0]:.3e}, "
+            f"{move[1]:.3e}) m from the run's axis puts {after:.3e} of itself in the "
+            f"window's outer band, above {_EDGE_TOLERANCE:g}: widen the window or "
+            "recentre the plane (Recentre) before launching it"
+        )
+        raise TranslationError(msg)
+    return moved
 
 
 def _scalar_reading(

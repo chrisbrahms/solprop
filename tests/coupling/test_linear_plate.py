@@ -241,7 +241,7 @@ def test_tilted_plate_displacement(alpha):
     """V9 and Q3: the window-mode centroid on the output plane against a ray trace,
     the reported displacement d sin(alpha - beta) / cos(beta), the translation
     d n_hat_perp and advance d cos(alpha), and the origin mode holding exactly the
-    displacement in the plane's origin."""
+    displacement in the plane's held shift, its path origin unmoved."""
     space = FreeGrid(600e-6, 64, 600e-6, 32)
     plane = _plane(space)  # w = 100 um: z_R = 39 mm >> d, no diffraction to speak of
     glass = SpatialMedium(material=BK7)
@@ -277,10 +277,11 @@ def test_tilted_plate_displacement(alpha):
             )
         ],
     )
-    shift = held_report.elements[0].diagnostics["origin_shift_x"]
+    shift = held_report.elements[0].diagnostics["held_shift_x"]
     assert shift == diag["displacement_slow_x"]
-    assert held.geometry.origin[0] == pytest.approx(expected, rel=1e-8)
-    assert held.geometry.origin[2] == pytest.approx(ray_z, rel=1e-15)
+    # The shift is held beside the path, which the storage does not move.
+    assert held.geometry.held == (shift, 0.0)
+    assert held.geometry.origin == window.geometry.origin
     held_x = _centroid(held, space)[0]
     assert abs(held_x) < 2e-3 * expected
     # Moving the shift into the origin moves the field by exactly that shift.

@@ -321,6 +321,13 @@ class PlaneGeometry:
         Unit forward normal, laboratory frame. Default ``(0, 0, 1)``.
     x_axis : tuple of float, optional
         Unit local x axis, orthogonal to the normal. Default ``(1, 0, 0)``.
+    held : tuple of float, optional
+        A transverse displacement ``(h_x, h_y)`` held out of the field, m, along the
+        plane's own x and y axes (SEP 62 Q3): a point at window position ``(x, y)``
+        lies at ``origin + (h_x + x) x_axis + (h_y + y) y_axis``. ``origin``, the
+        normal and the axes are the path axis, which the storage of the field does
+        not move; the held shift is how the field is stored, not where the beam is.
+        Default ``(0, 0)``: the window is centred on the path axis.
 
     Raises
     ------
@@ -340,12 +347,13 @@ class PlaneGeometry:
     origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
     normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
     x_axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    held: tuple[float, float] = (0.0, 0.0)
 
     def __post_init__(self) -> None:
-        """Check the position, the side and the axes."""
-        values = [self.z, *self.origin, *self.normal, *self.x_axis]
+        """Check the position, the side, the axes and the held shift."""
+        values = [self.z, *self.origin, *self.normal, *self.x_axis, *self.held]
         if not all(math.isfinite(value) for value in values):
-            msg = "a plane's position, origin and axes must be finite"
+            msg = "a plane's position, origin, axes and held shift must be finite"
             raise CouplingError(msg)
         normal = np.asarray(self.normal, dtype=float)
         x_axis = np.asarray(self.x_axis, dtype=float)
@@ -363,6 +371,10 @@ class PlaneGeometry:
         object.__setattr__(self, "origin", tuple(float(one) for one in self.origin))
         object.__setattr__(self, "normal", tuple(float(one) for one in self.normal))
         object.__setattr__(self, "x_axis", tuple(float(one) for one in self.x_axis))
+        if len(self.held) != 2:
+            msg = f"a plane's held shift is (h_x, h_y), got {self.held!r}"
+            raise CouplingError(msg)
+        object.__setattr__(self, "held", tuple(float(one) for one in self.held))
 
     @property
     def y_axis(self) -> tuple[float, float, float]:  # numpydoc ignore=RT01
@@ -371,7 +383,7 @@ class PlaneGeometry:
         return (float(value[0]), float(value[1]), float(value[2]))
 
     def oriented_as(self, other: "PlaneGeometry") -> bool:
-        """Return whether two planes share their normal, axes and origin.
+        """Return whether two planes share their normal, axes, origin and held shift.
 
         Parameters
         ----------
@@ -381,11 +393,13 @@ class PlaneGeometry:
         Returns
         -------
         bool
-            True when origin, normal and x axis agree to rounding.
+            True when origin, normal, x axis and held shift agree to rounding: a
+            field whose window is held off its path axis is not where a plane
+            centred on that axis expects it.
         """
         return all(
             np.allclose(getattr(self, name), getattr(other, name), rtol=0.0, atol=1e-12)
-            for name in ("origin", "normal", "x_axis")
+            for name in ("origin", "normal", "x_axis", "held")
         )
 
 

@@ -131,6 +131,14 @@ def test_a_spatial_plane_comes_back_whole(space, tmp_path):
     assert loaded.energy() == plane.energy()
 
 
+def test_a_held_shift_comes_back(tmp_path):
+    # SEP 62 Q3: the transverse shift held beside the path is part of the geometry.
+    plane = field_plane(spatial(LineGrid(4e-4, 32)).run(progress="none"))
+    geometry = dataclasses.replace(plane.geometry, held=(1e-5, 0.0))
+    held = dataclasses.replace(plane, geometry=geometry)
+    assert round_trip(held, tmp_path).geometry.held == (1e-5, 0.0)
+
+
 def test_a_plane_read_from_a_file_saves_as_it_read(tmp_path):
     source = tmp_path / "run.h5"
     spatial(RadialGrid(6e-4, 32)).run(source, progress="none")

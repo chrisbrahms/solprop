@@ -180,6 +180,7 @@ def _plane(record: Mapping[str, object]) -> FieldPlane:
             tuple(cast("Sequence[float]", geometry["origin"])),  # pyright: ignore[reportArgumentType] - three
             tuple(cast("Sequence[float]", geometry["normal"])),  # pyright: ignore[reportArgumentType] - three
             tuple(cast("Sequence[float]", geometry["x_axis"])),  # pyright: ignore[reportArgumentType] - three
+            tuple(cast("Sequence[float]", geometry.get("held", (0.0, 0.0)))),  # pyright: ignore[reportArgumentType] - two
         ),
         PlaneMetric(
             metric["kind"],  # pyright: ignore[reportArgumentType] - checked

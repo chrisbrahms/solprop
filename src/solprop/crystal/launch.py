@@ -192,7 +192,7 @@ class PlaneLaunch:
     Build it with :meth:`CrystalLaunch.plane`, which forms the recorded parts. The
     plane is held for the realisation and left out of the run's record: what the
     record (and so the configuration hash) holds is the face, the plane's
-    provenance and reference, and a digest of its samples rounded as
+    provenance, reference and geometry, and a digest of its samples rounded as
     :func:`~solprop.coupling.plane.basis_identity` rounds its tables (SEP 62
     section 6.6, option A).
 
@@ -210,6 +210,11 @@ class PlaneLaunch:
         The plane's reference record: the receiving run's time origin.
     digest : str
         SHA-256 of the samples' real and imaginary parts rounded to 40 bits.
+    geometry : collections.abc.Mapping
+        The plane's geometry record: its path origin, normal and axes, which place
+        it in the run's laboratory frame, and its held shift, which says where in
+        that frame the window's content lies (SEP 62 Q3). Two planes with equal
+        samples but another path or held shift launch another state.
     """
 
     plane: FieldPlane = field(metadata={"record": False}, repr=False)
@@ -218,6 +223,7 @@ class PlaneLaunch:
     source: Mapping[str, object]
     reference: Mapping[str, object]
     digest: str
+    geometry: Mapping[str, object]
 
     @classmethod
     def of(cls, plane: FieldPlane, model: FaceModel) -> "PlaneLaunch":
@@ -265,6 +271,12 @@ class PlaneLaunch:
             plane.provenance.record(),
             plane.reference.record(),
             f"{samples.shape}:{digest}",
+            {
+                "origin": list(plane.geometry.origin),
+                "normal": list(plane.geometry.normal),
+                "x_axis": list(plane.geometry.x_axis),
+                "held": list(plane.geometry.held),
+            },
         )
 
 

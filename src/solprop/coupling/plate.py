@@ -33,12 +33,17 @@ from the whole field and reported as ``phase_removed`` and ``delay_removed``, wh
 are absolute: the full delay between the two planes, with no air subtracted.
 
 **The displacement (Q3).** ``displacement="window"`` leaves the beam's whole lateral
-shift in the field, the window origin unchanged. ``"origin"`` removes the reference
-branch's shift at the carrier, ``Delta = -grad_kappa arg(J exp(-i kappa . n_hat_perp
-d))`` at ``kappa = 0`` (relative to the input axis; for an isotropic plate the
-classic ``d sin(alpha - beta) / cos(beta)``), as the linear phase
-``exp(+i kappa . Delta)``, and reports it as ``origin_shift_x``/``_y`` (m, the plane's
-own axes), which ``transport`` adds to the plane's origin.
+shift in the field, the window still centred on the input axis. ``"origin"`` removes
+the reference branch's shift at the carrier, ``Delta = -grad_kappa arg(J exp(-i
+kappa . n_hat_perp d))`` at ``kappa = 0`` (relative to the input axis; for an
+isotropic plate the classic ``d sin(alpha - beta) / cos(beta)``), as the linear
+phase ``exp(+i kappa . Delta)``, and adds it to the state's held shift (reported as
+``held_shift_x``/``_y``, m, the plane's own axes): the beam stays where it is, only
+its storage changes, and the plane's path origin is the same in both modes.
+``"recentre"`` removes the same shift and holds it nowhere: an ideal realignment
+that puts the reference branch back on the input axis (reported as
+``recentred_x``/``_y``, the move being minus these). The other branch's walk-off
+relative to the reference, and the lateral colour, stay in the field in every mode.
 
 **The window.** Like any propagation the plate moves content laterally in the
 window. The prototype has no ray (Nyquist) test like
@@ -140,8 +145,10 @@ class LinearPlate:
     reference : {"slow", "fast"} or float
         Whose affine phase moves into the plane's reference: a branch at the
         central column, or a stated group delay in s (no phase).
-    displacement : {"window", "origin"}
-        Where the lateral displacement is held (Q3).
+    displacement : {"window", "origin", "recentre"}
+        Where the reference branch's lateral displacement at the carrier is held
+        (Q3): in the field, in the plane's held shift, or nowhere (an ideal
+        realignment onto the input axis).
     warning_level : float
         The estimated rms relative field error above which a radial plane warns.
     azimuths : int
@@ -165,7 +172,7 @@ class LinearPlate:
     orientation: CrystalOrientation | None = None
     tilt: Tilt | None = None
     reference: Literal["slow", "fast"] | float = "slow"
-    displacement: Literal["window", "origin"] = "window"
+    displacement: Literal["window", "origin", "recentre"] = "window"
     warning_level: float = 1e-3
     azimuths: int = 16
     separation_margin: float = 1e-3
@@ -289,7 +296,7 @@ class LinearPlate:
     def _affine(
         self, central: dict[str, float | np.ndarray], omega0: float
     ) -> tuple[float, float, float, float]:
-        """Return ``phi_0``, ``tau_0`` and the origin shift removed."""
+        """Return ``phi_0``, ``tau_0`` and the shift removed from the field."""
         branch = 1 if self.reference == "fast" else 0
         if isinstance(self.reference, float | int) and not isinstance(
             self.reference, bool
@@ -300,7 +307,7 @@ class LinearPlate:
             tau = float(np.asarray(central["delays"])[branch])
             phi = float(np.asarray(central["phase"])[branch]) - omega0 * tau
         shift = (0.0, 0.0)
-        if self.displacement == "origin":
+        if self.displacement in ("origin", "recentre"):
             shift = (
                 float(np.asarray(central["shift_x"])[branch]),
                 float(np.asarray(central["shift_y"])[branch]),
@@ -340,6 +347,10 @@ class LinearPlate:
         phi, tau, shift_x, shift_y = self._affine(central, float(grid.omega0))
         if isinstance(state.space, LineGrid):
             shift_y = 0.0  # a line has no y origin: a crystal's y walk-off is moot
+        if isinstance(state.space, RadialGrid):
+            # The radial approximation averages the walk-off over the azimuth and
+            # removes no linear phase: nothing is taken out of the field to hold.
+            shift_x = shift_y = 0.0
         n_a = np.real(self.outside.index(omega))
         weights = _sample_weights(state)
         spectrum = state.spectrum
@@ -372,7 +383,10 @@ class LinearPlate:
                 central,
                 affine,
             )
-        after = state.with_spectrum(out)
+        held = state.held
+        if self.displacement == "origin":
+            held = (held[0] + shift_x, held[1] + shift_y)
+        after = state.with_spectrum(out, held=held)
         edge = _edge_share(after)
         if edge > self.edge_tolerance:
             msg = (
@@ -394,8 +408,10 @@ class LinearPlate:
             "displacement_fast_y": float(np.asarray(central["shift_y"])[1]),
             "round_trip_delay_slow": float(np.asarray(central["round_trip"])[0]),
             "round_trip_delay_fast": float(np.asarray(central["round_trip"])[1]),
-            "origin_shift_x": shift_x,
-            "origin_shift_y": shift_y,
+            "held_shift_x": shift_x if self.displacement == "origin" else 0.0,
+            "held_shift_y": shift_y if self.displacement == "origin" else 0.0,
+            "recentred_x": shift_x if self.displacement == "recentre" else 0.0,
+            "recentred_y": shift_y if self.displacement == "recentre" else 0.0,
             "axial_advance": float(translation[2]),
             "translation_x": float(translation[0]),
             "translation_y": float(translation[1]),
