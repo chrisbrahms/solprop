@@ -275,6 +275,13 @@ class LaunchState(NamedTuple):
         1e-9 m and launched as if zero: an unrecorded piston phase ``k dz``
         between the members (about 8e-3 rad at 800 nm at the tolerance). Zero
         with fewer than two plane members.
+    axis : PlaneGeometry or None
+        The run's transverse axis: the first plane member's path (its ``z``, path
+        origin, normal and axes; its held shift is the member's, not the axis's),
+        on which the run's window is centred (SEP 62 Q3). The run's exit planes
+        continue it (:func:`~solprop.processing.crystal_exit.crystal_exit`). None
+        without a plane member: the run's own axis, the laboratory z axis through
+        the origin.
     """
 
     state: Complex[np.ndarray, "n_modes 2 n_omega"]
@@ -285,6 +292,7 @@ class LaunchState(NamedTuple):
     origin: PlaneReference | None = None
     handed_over: bool = False
     axial_mismatch: float = 0.0
+    axis: PlaneGeometry | None = None
 
 
 def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
@@ -543,6 +551,9 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
             origin,
             handed_over=origin is not None,
             axial_mismatch=mismatch,
+            axis=None
+            if run_axis is None
+            else dataclasses.replace(run_axis, side=None, held=(0.0, 0.0)),
         ),
         tables,
     )

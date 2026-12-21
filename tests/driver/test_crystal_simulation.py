@@ -1931,6 +1931,8 @@ def test_the_tables_are_released_after_the_first_translation():
         "external",
         "origin",
         "handed_over",
+        "axial_mismatch",
+        "axis",
     )
     assert spec.launch_state._fields == fields
     assert not any(isinstance(value, BranchTables) for value in spec.launch_state)

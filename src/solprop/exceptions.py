@@ -45,6 +45,7 @@ __all__ = [
     "ModeError",
     "NoZeroDispersionError",
     "NoiseError",
+    "OffAxisWarning",
     "OpticsGeometryError",
     "OutputError",
     "OutputRequestError",
@@ -565,6 +566,21 @@ class ApertureEdgeWarning(SolpropWarning):
     Amplitude-weighted ``tanh`` with ``2 <= r/w < 4`` (SEP 23, open question 10): the
     profile slopes at its centre, so a bright beam there is collected with a lattice
     error near ``1e-5``, where ``rcos`` is flat inside ``r - w``.
+    """
+
+
+class OffAxisWarning(SolpropWarning):
+    """A lens, aperture or mask on the path axis meets a beam off that axis.
+
+    Issued by :func:`solprop.coupling.transport`, at most once per element and call,
+    when a :class:`~solprop.coupling.ThinLens`, :class:`~solprop.coupling.Aperture`
+    or :class:`~solprop.coupling.TransmissionMask` with no stated ``centre`` meets a
+    beam whose energy centroid lies more than a tenth of its rms radius off the
+    path axis (SEP 62 Q3). It names the earlier element of the same call that
+    displaced the beam as a side effect (a tilted or walking-off
+    :class:`~solprop.coupling.LinearPlate`), or else says the offset came with the
+    plane's field, and gives the remedies. Silence it per element with
+    ``warn_offset=False``.
     """
 
 

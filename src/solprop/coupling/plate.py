@@ -45,7 +45,12 @@ that puts the reference branch back on the input beam's axis (reported as
 ``recentred_x``/``_y``, the move being minus these). The other branch's walk-off
 relative to the reference, and the lateral colour, stay in the field in every mode.
 Under a stated group delay (``reference=<float>``), which names no branch, the slow
-branch's shift is the one held or removed.
+branch's shift is the one held or removed. The shift the plate leaves in the beam,
+held or in the window (zero under ``"recentre"``), is reported as
+``side_shift_x``/``_y``: a side effect known before the field is touched, which
+:func:`solprop.coupling.transport` keeps in its ledger of displacements to name the
+cause when a lens, aperture or mask centred on the path axis meets the beam off it
+(:class:`~solprop.exceptions.OffAxisWarning`).
 
 **The window.** Like any propagation the plate moves content laterally in the
 window. The prototype has no ray (Nyquist) test like
@@ -299,7 +304,7 @@ class LinearPlate:
     def _affine(
         self, central: dict[str, float | np.ndarray], omega0: float
     ) -> tuple[float, float, float, float]:
-        """Return ``phi_0``, ``tau_0`` and the shift removed from the field."""
+        """Return ``phi_0``, ``tau_0`` and the reference branch's carrier shift."""
         branch = 1 if self.reference == "fast" else 0
         if isinstance(self.reference, float | int) and not isinstance(
             self.reference, bool
@@ -312,13 +317,12 @@ class LinearPlate:
         else:
             tau = float(np.asarray(central["delays"])[branch])
             phi = float(np.asarray(central["phase"])[branch]) - omega0 * tau
-        shift = (0.0, 0.0)
-        if self.displacement in ("origin", "recentre"):
-            shift = (
-                float(np.asarray(central["shift_x"])[branch]),
-                float(np.asarray(central["shift_y"])[branch]),
-            )
-        return phi, tau, shift[0], shift[1]
+        return (
+            phi,
+            tau,
+            float(np.asarray(central["shift_x"])[branch]),
+            float(np.asarray(central["shift_y"])[branch]),
+        )
 
     # ----------------------------------------------------------------- apply
 
@@ -350,13 +354,18 @@ class LinearPlate:
         omega = np.asarray(grid.omega)[band]
         rotation = self._rotation()
         central = self._central(float(grid.omega0), rotation)
-        phi, tau, shift_x, shift_y = self._affine(central, float(grid.omega0))
+        phi, tau, side_x, side_y = self._affine(central, float(grid.omega0))
         if isinstance(state.space, LineGrid):
-            shift_y = 0.0  # a line has no y origin: a crystal's y walk-off is moot
+            side_y = 0.0  # a line has no y origin: a crystal's y walk-off is moot
         if isinstance(state.space, RadialGrid):
             # The radial approximation averages the walk-off over the azimuth and
             # removes no linear phase: nothing is taken out of the field to hold.
-            shift_x = shift_y = 0.0
+            side_x = side_y = 0.0
+        shift_x, shift_y = 0.0, 0.0
+        if self.displacement in ("origin", "recentre"):
+            shift_x, shift_y = side_x, side_y
+        if self.displacement == "recentre":
+            side_x = side_y = 0.0
         n_a = np.real(self.outside.index(omega))
         weights = _sample_weights(state)
         spectrum = state.spectrum
@@ -418,6 +427,8 @@ class LinearPlate:
             "held_shift_y": shift_y if self.displacement == "origin" else 0.0,
             "recentred_x": shift_x if self.displacement == "recentre" else 0.0,
             "recentred_y": shift_y if self.displacement == "recentre" else 0.0,
+            "side_shift_x": side_x,
+            "side_shift_y": side_y,
             "axial_advance": float(translation[2]),
             "translation_x": float(translation[0]),
             "translation_y": float(translation[1]),

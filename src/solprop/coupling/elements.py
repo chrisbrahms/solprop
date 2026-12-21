@@ -1034,13 +1034,137 @@ def _symmetric_transmission(
     return reference
 
 
+def _held(state: SpatialState) -> tuple[float, float]:
+    """Return the state's held shift, m; a line holds no y (it is uniform in y)."""
+    if isinstance(state.space, LineGrid):
+        return state.held[0], 0.0
+    return state.held
+
+
+def _element_centre(
+    state: SpatialState, centre: tuple[float, float] | None, element: str
+) -> tuple[float, float]:
+    """Return a position-dependent element's centre on the path axis, m.
+
+    The centre is in the plane's own axes, relative to the path axis; ``None`` is
+    the path axis itself. The element acts at window position ``centre - held``
+    (SEP 62 Q3, the laboratory frame), so the plate's storage mode changes nothing.
+
+    - Raises: CouplingError if the centre is not finite; on a radial plane, if it or
+      the held shift is not zero (a radial field is centred on the axis); on a line
+      plane, if its y is not zero (a line is uniform in y).
+    """
+    x, y = (0.0, 0.0) if centre is None else (float(centre[0]), float(centre[1]))
+    if not (math.isfinite(x) and math.isfinite(y)):
+        msg = f"{element}: the centre must be finite, got {centre}"
+        raise CouplingError(msg)
+    if isinstance(state.space, RadialGrid):
+        if (x, y) != (0.0, 0.0):
+            msg = (
+                f"{element}: an off-axis element breaks cylindrical symmetry: use a "
+                "Cartesian FreeGrid"
+            )
+            raise CouplingError(msg)
+        if state.held != (0.0, 0.0):
+            msg = (
+                f"{element}: a radial plane holds a shift of {state.held} m, which "
+                "puts the beam off the element's axis: use a Cartesian FreeGrid"
+            )
+            raise CouplingError(msg)
+    if isinstance(state.space, LineGrid) and y != 0.0:
+        msg = (
+            f"{element}: a line plane (LineGrid) is uniform in y, so a centre's y "
+            f"must be zero, got {y} m"
+        )
+        raise CouplingError(msg)
+    return x, y
+
+
+def _relative_nodes(
+    state: SpatialState, centre: tuple[float, float]
+) -> tuple[_Positions, _Positions]:
+    """Return the nodes' positions relative to an element's centre, m.
+
+    A node at window position ``(x, y)`` lies at ``held + (x, y)`` from the path
+    axis; relative to the centre ``c`` (path-axis coordinates) it is at ``held +
+    (x, y) - c``.
+
+    - ``centre``: from :func:`_element_centre`.
+    - Returns: ``x`` and ``y``, each shape ``(n_nodes,)``, x fastest.
+    """
+    x, y = _nodes(state.space)
+    held = _held(state)
+    return x + (held[0] - centre[0]), y + (held[1] - centre[1])
+
+
+def _beam_offset(state: SpatialState) -> tuple[float, float, float]:
+    """Return the beam's energy centroid from the path axis and its rms radius, m.
+
+    The centroid is the held shift plus the window's energy centroid, weighted as
+    :class:`Recentre` weights it (each node's reference-measure content summed over
+    the components and the bins). The rms radius is the energy-weighted root mean
+    square distance from that centroid, ``sqrt(<(x - x_c)^2 + (y - y_c)^2>)``; on a
+    line plane (uniform in y) only x enters it. A radial plane's centroid is on the
+    axis; a zero field gives zeros.
+
+    - Returns: ``(x_c, y_c, rms)`` in m, the centroid in the plane's own axes.
+    """
+    index = np.real(_index(state.medium, state.grid))
+    content = _node_content(
+        state.space, state.grid, index, _to_field(state.space, state.spectrum)
+    )
+    total = float(np.sum(content))
+    if total == 0:
+        return 0.0, 0.0, 0.0
+    x, y = _nodes(state.space)
+    if isinstance(state.space, RadialGrid):
+        return 0.0, 0.0, math.sqrt(float(content @ (x * x)) / total)
+    x_c = float(content @ x) / total
+    y_c = 0.0 if isinstance(state.space, LineGrid) else float(content @ y) / total
+    spread = (x - x_c) ** 2
+    if not isinstance(state.space, LineGrid):
+        spread = spread + (y - y_c) ** 2
+    held = _held(state)
+    return held[0] + x_c, held[1] + y_c, math.sqrt(float(content @ spread) / total)
+
+
+def _vector(value: tuple[float, float], scale: float, unit: str) -> str:
+    """Format a transverse vector for a message, naming only the axes it has.
+
+    - ``value``: ``(x, y)`` in SI units; ``scale`` multiplies it into `unit`.
+    - Returns: ``+185.8 µm in x``, or ``(+1.0, -2.0) µm in (x, y)``.
+    """
+    x, y = value[0] * scale, value[1] * scale
+    size = math.hypot(x, y)
+    if abs(y) <= 1e-3 * size:
+        return f"{x:+.4g} {unit} in x"
+    if abs(x) <= 1e-3 * size:
+        return f"{y:+.4g} {unit} in y"
+    return f"({x:+.4g}, {y:+.4g}) {unit} in (x, y)"
+
+
+def _lens_label(focal_length: float | _SpectralFunction) -> str:
+    """Return a lens's name in reports and warnings."""
+    if isinstance(focal_length, float | int):
+        return f"ThinLens(f={focal_length:g} m)"
+    return "ThinLens(chromatic f)"
+
+
 @dataclass(frozen=True, eq=False)
 class ThinLens:
     r"""A thin paraxial lens, the phase screen :math:`e^{-ik(\omega)r^2/(2f(\omega))}`.
 
     :math:`k=\operatorname{Re}n\,\omega/c` is the wave number of the plane's
-    medium and :math:`r` the distance from the plane's axis. The screen is
-    certified per field against `model_error` (:class:`ScreenCertificate`).
+    medium and :math:`r` the distance from the lens's centre, which lies on the
+    plane's path axis unless `centre` moves it: a node at window position ``(x,
+    y)`` lies at ``held + (x, y)`` from the path axis (SEP 62 Q3), so the lens acts
+    on the beam where it is, however the plane stores it. The screen is certified
+    per field against `model_error` (:class:`ScreenCertificate`).
+
+    A beam ``a`` off the lens's centre leaves it steered by ``-a/f`` (rad, the
+    paraxial angle in the optics convention); :func:`~solprop.coupling.transport`
+    warns (:class:`~solprop.exceptions.OffAxisWarning`) when a lens with no stated
+    centre meets a beam off its centre by more than a tenth of its rms radius.
 
     Attributes
     ----------
@@ -1049,6 +1173,14 @@ class ThinLens:
         positive angular frequency in rad/s returning it per band bin.
     model_error : float
         Required thin-screen budget in (0, 1).
+    centre : tuple of float or None
+        The lens's centre ``(x, y)`` in m, in the plane's own axes relative to its
+        path axis. ``None`` (the default) is the path axis; a stated centre, even
+        ``(0, 0)``, never warns. A line plane takes ``y = 0`` only, a radial plane
+        no centre but the axis.
+    warn_offset : bool
+        Whether :func:`~solprop.coupling.transport` may warn of an off-axis beam.
+        Default True.
 
     Examples
     --------
@@ -1059,6 +1191,8 @@ class ThinLens:
 
     focal_length: float | _SpectralFunction
     model_error: float
+    centre: tuple[float, float] | None = None
+    warn_offset: bool = True
 
     def apply(self, state: SpatialState) -> ElementResult:
         """Apply the lens screen.
@@ -1076,7 +1210,8 @@ class ThinLens:
         Raises
         ------
         CouplingError
-            If a focal length is zero or not finite.
+            If a focal length is zero or not finite, or the centre is not one the
+            plane takes.
         """
         band = _band(state.grid)
         omega = state.grid.omega[band]
@@ -1085,16 +1220,12 @@ class ThinLens:
             msg = "a thin lens needs a nonzero focal length on every band bin"
             raise CouplingError(msg)
         wavenumber = np.real(_index(state.medium, state.grid))[band] * omega / C
-        x, y = _nodes(state.space)
+        label = _lens_label(self.focal_length)
+        x, y = _relative_nodes(state, _element_centre(state, self.centre, label))
         square = x * x + y * y
         curvature = wavenumber / (2 * focal)
         transmission = np.exp(-1j * square[:, None] * curvature[None, :])
         gradient = np.sqrt(square)[:, None] * np.abs(2 * curvature)[None, :]
-        label = (
-            f"ThinLens(f={self.focal_length:g} m)"
-            if isinstance(self.focal_length, float | int)
-            else "ThinLens(chromatic f)"
-        )
         return _apply_screen(
             state,
             transmission,
@@ -1136,9 +1267,15 @@ class Aperture:
         unused for ``hard``. Default 0.
     kind : {'hard', 'tanh', 'rcos', 'supergauss'}
         Edge profile. Default ``'hard'``.
-    centre : tuple of float
-        Centre ``(x, y)`` in m in the local frame; a radial grid needs the axis. A
-        half-plane's edge is at the coordinate it names, and the other must be zero.
+    centre : tuple of float or None
+        Centre ``(x, y)`` in m, in the plane's own axes relative to its path axis
+        (SEP 62 Q3: a node at window position ``(x, y)`` lies at ``held + (x, y)``
+        from the path axis, so the aperture stands where it is, however the plane
+        stores the beam). ``None`` (the default) is the path axis; a stated centre,
+        even ``(0, 0)``, never warns of an off-axis beam
+        (:class:`~solprop.exceptions.OffAxisWarning`). A radial grid needs the axis.
+        A half-plane's edge is at the coordinate it names, and the other must be
+        zero.
     weighting : {'amplitude', 'quadrature'}
         ``'amplitude'`` applies ``W`` to the field, ``'quadrature'`` applies
         ``sqrt(W)``. Default ``'amplitude'``.
@@ -1148,6 +1285,9 @@ class Aperture:
     extent : tuple of float or None
         The full widths ``(D_x, D_y)`` of an ellipse or a rectangle in m, positive;
         ``None`` for any other shape.
+    warn_offset : bool
+        Whether :func:`~solprop.coupling.transport` may warn of a beam off the
+        aperture's centre. Default True.
 
     Examples
     --------
@@ -1160,10 +1300,11 @@ class Aperture:
     model_error: float
     edge: float = 0.0
     kind: Literal["hard", "tanh", "rcos", "supergauss"] = "hard"
-    centre: tuple[float, float] = (0.0, 0.0)
+    centre: tuple[float, float] | None = None
     weighting: Literal["amplitude", "quadrature"] = "amplitude"
     shape: ApertureShape | None = None
     extent: tuple[float, float] | None = None
+    warn_offset: bool = True
 
     def __post_init__(self) -> None:
         """Store a circle as ``None``, so naming the default records nothing new."""
@@ -1193,10 +1334,11 @@ class Aperture:
         if self.weighting not in ("amplitude", "quadrature"):
             msg = f"weighting is 'amplitude' or 'quadrature', got {self.weighting!r}"
             raise CouplingError(msg)
-        if not np.all(np.isfinite(self.centre)):
+        centre = (0.0, 0.0) if self.centre is None else self.centre
+        if not np.all(np.isfinite(centre)):
             msg = f"an aperture's centre must be finite, got {self.centre}"
             raise CouplingError(msg)
-        if isinstance(state.space, RadialGrid) and any(self.centre):
+        if isinstance(state.space, RadialGrid) and any(centre):
             msg = (
                 "an off-axis aperture breaks cylindrical symmetry: use a Cartesian "
                 "FreeGrid"
@@ -1214,15 +1356,20 @@ class Aperture:
                 f"{self.shape or 'circle'}"
             )
             raise CouplingError(msg)
-        x, y = _nodes(state.space)
+        if isinstance(state.space, RadialGrid):
+            _element_centre(state, None, "Aperture")  # refuses a held shift
+        # Positions relative to the path axis; a line's y is its own (uniform) one.
+        x, y = _relative_nodes(state, (0.0, 0.0))
         if self.shape is None and self.extent is not None:
             msg = "extent is an ellipse's or a rectangle's; a circle has a radius"
             raise CouplingError(msg)
         if self.shape is None:
-            distance = np.hypot(x - self.centre[0], y - self.centre[1])
+            distance = np.hypot(x - centre[0], y - centre[1])
             weight = aperture_profile(distance, self.radius, self.edge, self.kind)
         else:
-            weight = self._shaped_weight(isinstance(state.space, RadialGrid), x, y)
+            weight = self._shaped_weight(
+                isinstance(state.space, RadialGrid), x, y, centre
+            )
         amplitude = np.sqrt(weight) if self.weighting == "quadrature" else weight
         n_band = int(np.sum(_band(state.grid)))
         transmission = np.repeat(amplitude[:, None], n_band, axis=1).astype(complex)
@@ -1245,10 +1392,12 @@ class Aperture:
         radial: bool,
         x: Float[np.ndarray, " n_nodes"],
         y: Float[np.ndarray, " n_nodes"],
+        centre: tuple[float, float],
     ) -> Float[np.ndarray, " n_nodes"]:
         """Return the weight of a shape other than a circle at the nodes.
 
-        - ``x``, ``y``: the nodes in m, shape ``(n_nodes,)``.
+        - ``x``, ``y``: the nodes from the path axis in m, shape ``(n_nodes,)``.
+        - ``centre``: the aperture's centre from the path axis, m.
         - Returns: the weight in ``[0, 1]``, shape ``(n_nodes,)``.
         """
         shape = self.shape
@@ -1278,7 +1427,7 @@ class Aperture:
             )
             raise CouplingError(msg)
         off_axis = 1 if shape.startswith("half_plane_x") else 0
-        if half_plane and self.centre[off_axis] != 0:
+        if half_plane and centre[off_axis] != 0:
             msg = f"a {shape} has an edge on one axis; its other centre must be zero"
             raise CouplingError(msg)
         extent = (0.0, 0.0) if self.extent is None else self.extent
@@ -1286,31 +1435,48 @@ class Aperture:
             outline = aperture_outline(shape, 0.0, extent, self.edge, self.kind)
         except OutputError as error:
             raise CouplingError(str(error)) from error
-        return outline.weight(self.centre[0] - x, self.centre[1] - y)
+        return outline.weight(centre[0] - x, centre[1] - y)
 
 
 @dataclass(frozen=True, eq=False)
 class TransmissionMask:
     """A complex field transmission, as a function or as samples at the nodes.
 
+    A function is evaluated at the nodes' positions relative to the mask's centre,
+    which lies on the plane's path axis unless `centre` moves it: a node at window
+    position ``(x, y)`` lies at ``held + (x, y)`` from the path axis (SEP 62 Q3),
+    so the mask acts on the beam where it is, however the plane stores it. Samples
+    are the window's own, and need the window centred on the path axis.
+
     Attributes
     ----------
     transmission : callable or array_like
-        ``T(x, y, omega)`` in the optics convention (positions in m, shape
-        ``(n_nodes,)``; band angular frequencies in rad/s, shape ``(n_band,)``;
-        a result broadcasting to ``(n_nodes, n_band)``), or samples at the
-        state's nodes, shape ``(n_nodes,)`` or ``(n_nodes, n_band)``. A
+        ``T(x, y, omega)`` in the optics convention (positions in m from the mask's
+        centre, shape ``(n_nodes,)``; band angular frequencies in rad/s, shape
+        ``(n_band,)``; a result broadcasting to ``(n_nodes, n_band)``), or samples
+        at the state's nodes, shape ``(n_nodes,)`` or ``(n_nodes, n_band)``. A
         function on a radial grid must not depend on the azimuth.
         ``|T| <= 1`` everywhere.
     model_error : float
         Required thin-screen budget in (0, 1).
     phase_only : bool
         Declare ``|T| = 1``: the local loss is then exactly zero. Default False.
+    centre : tuple of float or None
+        The mask's centre ``(x, y)`` in m, in the plane's own axes relative to its
+        path axis. ``None`` (the default) is the path axis; a stated centre, even
+        ``(0, 0)``, never warns of an off-axis beam
+        (:class:`~solprop.exceptions.OffAxisWarning`). A radial grid needs the axis;
+        samples need the axis and no held shift.
+    warn_offset : bool
+        Whether :func:`~solprop.coupling.transport` may warn of a beam off the
+        mask's centre. Default True.
     """
 
     transmission: _Transmission | ArrayLike
     model_error: float
     phase_only: bool = False
+    centre: tuple[float, float] | None = None
+    warn_offset: bool = True
 
     def apply(self, state: SpatialState) -> ElementResult:
         """Apply the mask.
@@ -1328,9 +1494,10 @@ class TransmissionMask:
         Raises
         ------
         CouplingError
-            If sampled values have the wrong shape, a declared phase-only mask
-            changes the modulus, or a function depends on the azimuth on a
-            radial grid.
+            If sampled values have the wrong shape or meet a held shift or a
+            centre, a declared phase-only mask changes the modulus, a function
+            depends on the azimuth on a radial grid, or the centre is not one the
+            plane takes.
         """
         if isinstance(state.space, LineGrid):
             msg = (
@@ -1342,17 +1509,26 @@ class TransmissionMask:
         band = _band(state.grid)
         omega = state.grid.omega[band]
         n_nodes = state.space.n_columns
+        centre = _element_centre(state, self.centre, "TransmissionMask")
         if callable(self.transmission):
             if isinstance(state.space, RadialGrid):
                 values = _symmetric_transmission(
                     self.transmission, state.space, omega, "TransmissionMask"
                 )
             else:
-                x, y = _nodes(state.space)
+                x, y = _relative_nodes(state, centre)
                 values = _evaluate_transmission(
                     self.transmission, x, y, omega, "TransmissionMask"
                 )
         else:
+            if centre != (0.0, 0.0) or _held(state) != (0.0, 0.0):
+                msg = (
+                    "TransmissionMask samples are the window's own, which here is "
+                    f"held {state.held} m off the path axis (or the mask is given "
+                    f"the centre {self.centre}): give the transmission as a "
+                    "function of position, or recentre the plane (Recentre) first"
+                )
+                raise CouplingError(msg)
             array = np.asarray(self.transmission, dtype=np.complex128)
             if array.ndim == 1:
                 array = array[:, None]
@@ -1389,13 +1565,18 @@ class TransmissionMask:
 class Alignment:
     """A lateral displacement and a paraxial tilt of a Cartesian field.
 
-    The field is tilted about the plane's origin and then displaced rigidly:
+    The field is tilted about the plane's path axis and then displaced rigidly:
     ``E'(x, y) = T(x - d_x, y - d_y) E(x - d_x, y - d_y)`` with the optics-convention
-    tilt ``T = exp(+i k (x sin(theta_x) + y sin(theta_y)))``, ``k`` the medium's
-    real wave number. A positive displacement moves the beam towards +x (+y); a
-    positive tilt makes it propagate towards +x (+y). The displacement is exact in
-    the periodic DFT representation; the tilt is a phase screen certified against
-    `model_error`. A radial grid refuses both.
+    tilt ``T = exp(+i k ((h_x + x) sin(theta_x) + (h_y + y) sin(theta_y)))``, ``k``
+    the medium's real wave number and ``(h_x, h_y)`` the plane's held shift, so that
+    ``h + (x, y)`` is the node's position from the path axis (SEP 62 Q3). The pivot
+    sets only a constant phase, ``k h . sin(theta)`` beside a pivot at the window
+    centre, which matters between plane members launched together; the beam's
+    direction and shape do not depend on it, so the tilt has no centre and never
+    warns of an off-axis beam. A positive displacement moves the beam towards +x
+    (+y); a positive tilt makes it propagate towards +x (+y). The displacement is a
+    deliberate move, exact in the periodic DFT representation; the tilt is a phase
+    screen certified against `model_error`. A radial grid refuses both.
 
     Attributes
     ----------
@@ -1463,7 +1644,7 @@ class Alignment:
             band = _band(state.grid)
             index = np.real(_index(state.medium, state.grid))[band]
             wavenumber = index * state.grid.omega[band] / C
-            x, y = _nodes(space)
+            x, y = _relative_nodes(state, (0.0, 0.0))
             projection = x * math.sin(self.tilt[0]) + y * math.sin(self.tilt[1])
             slope = math.hypot(math.sin(self.tilt[0]), math.sin(self.tilt[1]))
             result = _apply_screen(
@@ -1882,7 +2063,15 @@ class Mirror:
             state,
             after,
             element="Mirror",
-            extras=_Extras(notes=("p = s x k for both beams; no conjugation",)),
+            extras=_Extras(
+                diagnostics={
+                    "image_xx": float(image[0, 0]),
+                    "image_xy": float(image[0, 1]),
+                    "image_yx": float(image[1, 0]),
+                    "image_yy": float(image[1, 1]),
+                },
+                notes=("p = s x k for both beams; no conjugation",),
+            ),
         )
 
 

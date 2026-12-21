@@ -320,6 +320,69 @@ def test_exit_plane_enters_a_crystal_of_another_cut_and_a_far_field():
     )
 
 
+@pytest.mark.medium
+def test_an_exit_plane_continues_the_run_axis():
+    # SEP 62 Q3 (item 5): an exit plane's path origin is the run's axis advanced by
+    # the length run. The first run (no plane member) runs along the laboratory z
+    # axis; the second is launched from its exit plane with the path moved 40 um
+    # along +x, so its exit lies at (40 um, 0, L). A bypass of the second run
+    # (the first exit through L/2 of air) ends on the same plane at (0, 0, L): the
+    # two launch together, the bypass 40 um along -x of the second exit's axis.
+    # (Before, every exit plane had its origin at zero, and the pair was refused as
+    # lying L apart along the normal.)
+    face = Face(AIR, "reflectionless")
+    first = field_plane(_one(LENGTH / 2), exit=face)
+    assert first.geometry.origin == (0.0, 0.0, pytest.approx(LENGTH / 2, rel=1e-15))
+    offset = 40e-6
+    moved = dataclasses.replace(
+        first,
+        geometry=dataclasses.replace(first.geometry, origin=(offset, 0.0, LENGTH / 2)),
+    )
+    second = field_plane(
+        _run(CrystalLaunch.plane(moved, model="reflectionless"), LENGTH / 2)[1],
+        exit=face,
+    )
+    assert second.geometry.origin == pytest.approx((offset, 0.0, LENGTH), rel=1e-15)
+    assert second.geometry.z == pytest.approx(LENGTH, rel=1e-15)
+    assert second.geometry.held == (0.0, 0.0)
+    bypass = transport(first, [FreeSpace(LENGTH / 2, AIR)])[0]
+    assert bypass.geometry.origin == pytest.approx((0.0, 0.0, LENGTH), rel=1e-15)
+    # A test construct: the bypass is given the second exit's time origin (as if a
+    # delay line matched them), so the pair is not refused for wrapping in time.
+    bypass = dataclasses.replace(bypass, reference=second.reference)
+    simulation = _simulation(
+        CrystalLaunch.plane(second, model="reflectionless")
+        + CrystalLaunch.plane(bypass, model="reflectionless"),
+        LENGTH / 2,
+        chi3=None,
+        budget=1e-6,
+    )
+    both = np.asarray(_spec(simulation).launch_state.state)
+    alone = _simulation(
+        CrystalLaunch.plane(second, model="reflectionless"),
+        LENGTH / 2,
+        chi3=None,
+        budget=1e-6,
+    )
+    lone = _simulation(
+        CrystalLaunch.plane(bypass, model="reflectionless"),
+        LENGTH / 2,
+        chi3=None,
+        budget=1e-6,
+    )
+    placed = both - np.asarray(_spec(alone).launch_state.state)
+    centred = np.asarray(_spec(lone).launch_state.state)
+    assert _x_centroid(placed) - _x_centroid(centred) == pytest.approx(
+        -offset, rel=1e-9
+    )
+
+
+def _x_centroid(state: np.ndarray) -> float:
+    field = np.fft.ifft(state, axis=0)
+    weight = np.sum(np.abs(field) ** 2, axis=(1, 2))
+    return float(weight @ np.asarray(SPACE.x) / weight.sum())
+
+
 # --- The identity key and the refusals -----------------------------------------------
 
 

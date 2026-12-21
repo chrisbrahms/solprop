@@ -3721,7 +3721,11 @@ def launch_identity(spec: CrystalSpec, grid: TimeGrid) -> dict[str, object]:
         ``budget``, the budget in force (a float), and ``branch_shares``, the slow
         and the fast branch's share of ``sum_c w_c sum_b w_b |a|^2`` (``w_c`` the
         column weights, ``w_b`` the grid's energy weights), each rounded to six
-        decimal places; ``[0.0, 0.0]`` for a launch with no energy.
+        decimal places; ``[0.0, 0.0]`` for a launch with no energy. A run launched
+        from a plane adds ``axis``, its transverse axis (SEP 62 Q3): the first plane
+        member's ``z`` (m), path ``origin`` (m), ``normal`` and ``x_axis``, which
+        the run's exit planes continue; it is keyed already through the plane
+        member's geometry.
     """
     state = spec.launch_state.state
     columns = np.asarray(spec.space.spectral_weights, dtype=np.float64)
@@ -3729,10 +3733,19 @@ def launch_identity(spec: CrystalSpec, grid: TimeGrid) -> dict[str, object]:
     energy = np.einsum("c,cjb,b->j", columns, np.abs(state) ** 2, weights)
     total = float(np.sum(energy))
     shares = [0.0, 0.0] if total == 0.0 else [float(e) / total for e in energy]
-    return {
+    identity: dict[str, object] = {
         "budget": float(spec.launch_state.budget),
         "branch_shares": [round(share, 6) for share in shares],
     }
+    axis = spec.launch_state.axis
+    if axis is not None:
+        identity["axis"] = {
+            "z": axis.z,
+            "origin": list(axis.origin),
+            "normal": list(axis.normal),
+            "x_axis": list(axis.x_axis),
+        }
+    return identity
 
 
 def check_crystal(

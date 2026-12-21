@@ -28,6 +28,7 @@ from solprop.coupling import (
     LinearPlate,
     PlaneGeometry,
     PlaneReference,
+    ThinLens,
     transport,
 )
 from solprop.crystal import (
@@ -36,7 +37,7 @@ from solprop.crystal import (
     CrystalMedium,
     CrystalOrientation,
 )
-from solprop.exceptions import TranslationError
+from solprop.exceptions import OffAxisWarning, TranslationError
 from solprop.grid import FieldGrid, LineGrid
 from solprop.physdata import OptmatGlass, SellmeierGlass
 from solprop.pulses import GaussianPulse, SpatialPulse
@@ -166,6 +167,29 @@ def test_a_plane_member_and_a_pump_launch_the_same_state_in_either_mode():
 
 
 @pytest.mark.medium
+def test_a_lens_after_the_plate_changes_nothing_between_modes():
+    # V26 with a lens between the plate and the launch: the lens acts about the
+    # path axis whichever way the plate stored the shift, so the launched states
+    # agree to rounding (they differed by 0.24 relative when the lens acted about
+    # the window centre). The lens on the axis warns of the plate's displacement.
+    lens = ThinLens(0.5, model_error=0.5)
+    states = {}
+    for mode in ("window", "origin"):
+        plate = LinearPlate(
+            GLASS,
+            D,
+            AIR,
+            "reflectionless",
+            tilt=("y", ALPHA),
+            displacement=mode,  # pyright: ignore[reportArgumentType] - a test value
+        )
+        with pytest.warns(OffAxisWarning, match=r"by \+185\.8 µm in x"):
+            signal = transport(_signal(), [plate, lens])[0]
+        states[mode] = _realise(_plane(signal) + PUMP).state
+    assert _relative(states["window"], states["origin"]) < 1e-12
+
+
+@pytest.mark.medium
 def test_two_plane_members_launch_the_same_state_in_either_mode():
     # One plane through the tilted plate, one through an untilted plate of the same
     # glass d cos(alpha) thick: both output planes lie d cos(alpha) downstream on
@@ -198,6 +222,26 @@ def test_a_path_origin_offset_enters_as_a_translation():
         state = _realise(_plane(base) + _plane(plane)).state
         single = state - _realise(_plane(base)).state
         assert _centroid(single) - centre == pytest.approx(5e-5, rel=1e-9)
+
+
+def test_the_first_plane_member_sets_the_run_axis():
+    # SEP 62 Q3 (item 7): the run's axis is the first plane member's path, so member
+    # order matters when the path origins differ transversely. A and B lie on one
+    # plane, B's path 60 um along +x of A's; the pump is placed on the run's axis.
+    # A + B + pump puts the pump on A's path; B + A + pump on B's, 60 um along +x of
+    # A's.
+    offset = 60e-6
+    a = _signal()
+    b = _signal(PlaneGeometry(0.0, origin=(offset, 0.0, 0.0)))
+    pump_from_a = []
+    for first, second in ((a, b), (b, a)):
+        planes = _plane(first) + _plane(second)
+        pump = _realise(planes + PUMP).state - _realise(planes).state
+        alone = _realise(_plane(first)).state
+        member_a = alone if first is a else _realise(planes).state - alone
+        pump_from_a.append(_centroid(pump) - _centroid(member_a))
+    assert pump_from_a[0] == pytest.approx(0.0, abs=1e-12)
+    assert pump_from_a[1] == pytest.approx(offset, rel=1e-9)
 
 
 def test_the_identity_holds_the_held_shift_and_the_path():

@@ -28,6 +28,13 @@ from the record's ``beta1``: ``delay = tau_0 + beta1 (z - z_0)`` and ``phase =
 phi_0``, both calibrated, with ``(phi_0, tau_0)`` the record's origin and ``z_0`` the
 run's first position.
 
+**Geometry.** The exit plane continues the run's axis (SEP 62 Q3): its path origin
+is the run's axis advanced along its normal by the length run, ``z - z_0``, with the
+axis's normal and axes, and no held shift (a walk-off is in the field). A run
+launched from a plane has the first plane member's path as its axis (recorded as
+the configuration's ``realised_launch.axis``); any other run has the laboratory z
+axis through the origin, at ``z_0``.
+
 **Energy.** The report's energies are the vector flux of the outside equal-flux
 amplitudes (SEP 62 section 4.2). The plane's own metric is SEP 34's per-component
 measure (:meth:`~solprop.coupling.plane.FieldPlane.energy`), which reads p-polarised
@@ -78,6 +85,33 @@ def _tables(record: Mapping[str, object]) -> BranchTables:
         admitted=np.asarray(record["admitted"], dtype=bool),
         k_z=np.asarray(record["k_z"], dtype=np.float64),
         anchor_bin=int(cast("int", record["anchor_bin"])),
+    )
+
+
+def _exit_geometry(
+    configuration: Mapping[str, object], start: float, position: float
+) -> PlaneGeometry:
+    """Return the exit plane's geometry: the run's axis advanced by its length.
+
+    - ``configuration``: the run's configuration, whose ``realised_launch.axis``
+      (present for a run launched from a plane) is the run's axis.
+    - ``start``, ``position``: the run's first position and the plane's, m.
+    """
+    length = position - start
+    realised = configuration.get("realised_launch")
+    axis = realised.get("axis") if isinstance(realised, Mapping) else None
+    if not isinstance(axis, Mapping):
+        return PlaneGeometry(position, origin=(0.0, 0.0, length))
+    record = cast("Mapping[str, object]", axis)
+    normal = np.asarray(cast("list[float]", record["normal"]), dtype=float)
+    origin = np.asarray(cast("list[float]", record["origin"]), dtype=float)
+    ahead = origin + length * normal
+    x_axis = cast("list[float]", record["x_axis"])
+    return PlaneGeometry(
+        float(cast("float", record["z"])) + length,
+        origin=(float(ahead[0]), float(ahead[1]), float(ahead[2])),
+        normal=(float(normal[0]), float(normal[1]), float(normal[2])),
+        x_axis=(float(x_axis[0]), float(x_axis[1]), float(x_axis[2])),
     )
 
 
@@ -173,7 +207,7 @@ def crystal_exit(
     beta1 = float(cast("float", record["beta1"]))
     start = float(metadata.initial_z or 0.0)
     reference = origin.plus(PlaneReference(0.0, beta1 * (position - start)))
-    geometry = PlaneGeometry(position)
+    geometry = _exit_geometry(metadata.configuration, start, position)
     flux = SpatialFlux.resolve(grid, free, face.outside, z=position, side=geometry.side)
     unit = "J/m" if free.n_y == 1 else "J"
     provenance = PlaneProvenance(

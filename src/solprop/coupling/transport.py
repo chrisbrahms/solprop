@@ -29,20 +29,30 @@ writing a new element; :func:`transport` is the one public way to run a sequence
 """
 
 import dataclasses
+import math
+import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from solprop.adiabatic import AdiabaticAdmission
 from solprop.constants import C
 from solprop.coupling.elements import (
+    Alignment,
+    Aperture,
     Element,
     ElementReport,
     FreeSpace,
     Mirror,
+    Recentre,
     SpatialState,
     SpectralTransfer,
+    ThinLens,
+    TransmissionMask,
+    _beam_offset,
+    _lens_label,
+    _vector,
 )
 from solprop.coupling.plane import (
     Calibration,
@@ -52,9 +62,9 @@ from solprop.coupling.plane import (
     PlaneMetric,
     PlaneReference,
 )
-from solprop.exceptions import CouplingError
+from solprop.exceptions import CouplingError, OffAxisWarning
 from solprop.fourier import spectrum_to_internal, spectrum_to_optics
-from solprop.grid import TimeGrid
+from solprop.grid import RadialGrid, TimeGrid
 from solprop.linear import Frame, frame_origin
 from solprop.optics import TransferFunction
 from solprop.spatial import FluxSide, SpatialFlux, SpatialMedium, spatial_energy
@@ -63,6 +73,14 @@ __all__ = ["TransportReport", "transport"]
 
 _AXIS_TOLERANCE = 1e-12
 """Agreement required between a declared output axis and the transported one."""
+
+OFFSET_THRESHOLD = 0.1
+"""The beam's offset from an element's centre, in rms radii, beyond which it warns.
+
+A lens, aperture or mask centred on the path axis (no stated ``centre``) warns
+(:class:`~solprop.exceptions.OffAxisWarning`) when the beam's energy centroid lies
+more than this many rms radii (energy-weighted, about the centroid) off the axis.
+"""
 
 
 @dataclass(frozen=True, eq=False)
@@ -198,6 +216,178 @@ def _state(plane: FieldPlane) -> SpatialState:
     )
 
 
+@dataclass(frozen=True)
+class _Displacement:
+    """A side-effect displacement an element of this call put into the beam.
+
+    Attributes
+    ----------
+    cause : str
+        The element and its position in the sequence.
+    x, y : float
+        The displacement in m, in the plane's own axes.
+    """
+
+    cause: str
+    x: float
+    y: float
+
+
+@dataclass
+class _OffAxisLedger:
+    """What one :func:`transport` call knows of the beam's distance from the axis.
+
+    Local to the call: a later call starts empty, and its warning then reads the
+    offset from the plane's field (the second trigger) without naming a cause.
+
+    Attributes
+    ----------
+    displacements : list of _Displacement
+        Side effects known before the field is touched: a plate's reference branch
+        displacement (held or in the window; nothing under ``"recentre"``).
+        :class:`~solprop.coupling.elements.Recentre` clears them.
+    deliberate : tuple of float
+        The sum of the deliberate moves of this call (an ``Alignment``'s
+        displacement), m: not a cause to warn of.
+    warned : set of int
+        The elements (by identity) that warned already in this call.
+    """
+
+    displacements: list[_Displacement] = field(default_factory=list)
+    deliberate: tuple[float, float] = (0.0, 0.0)
+    warned: set[int] = field(default_factory=set)
+
+    def after(self, element: Element, report: ElementReport, position: int) -> None:
+        """Record what an applied element did to the beam's position."""
+        diagnostics = report.diagnostics
+        if isinstance(element, Recentre):
+            self.displacements.clear()
+            self.deliberate = (0.0, 0.0)
+        elif isinstance(element, Alignment):
+            self.deliberate = (
+                self.deliberate[0] + float(element.displacement[0]),
+                self.deliberate[1] + float(element.displacement[1]),
+            )
+        elif isinstance(element, Mirror):
+            image = np.array(
+                [
+                    [diagnostics["image_xx"], diagnostics["image_xy"]],
+                    [diagnostics["image_yx"], diagnostics["image_yy"]],
+                ]
+            )
+            self.displacements = [
+                _Displacement(one.cause, *(float(v) for v in image @ [one.x, one.y]))
+                for one in self.displacements
+            ]
+            moved = image @ np.asarray(self.deliberate)
+            self.deliberate = (float(moved[0]), float(moved[1]))
+        side = (
+            float(diagnostics.get("side_shift_x", 0.0)),
+            float(diagnostics.get("side_shift_y", 0.0)),
+        )
+        if side != (0.0, 0.0):
+            cause = f"{report.element} (element {position})"
+            self.displacements.append(_Displacement(cause, *side))
+
+    def check(self, element: Element, state: SpatialState, position: int) -> None:
+        """Warn once if a position-dependent element meets the beam off its centre.
+
+        Only a lens, an aperture or a mask with no stated centre and
+        ``warn_offset`` true is checked, on a Cartesian or line plane. The beam's
+        offset is its energy centroid from the path axis
+        (:func:`~solprop.coupling.elements._beam_offset`); nothing is said while
+        it is within :data:`OFFSET_THRESHOLD` rms radii. Beyond, the ledger's
+        side effects, if they exceed the threshold, are named as the cause (the
+        first trigger); otherwise an offset that the call's deliberate moves do not
+        explain is said to come with the plane's field (the second).
+        """
+        if not isinstance(element, ThinLens | Aperture | TransmissionMask):
+            return
+        if not element.warn_offset or element.centre is not None:
+            return
+        if id(element) in self.warned or isinstance(state.space, RadialGrid):
+            return
+        x, y, rms = _beam_offset(state)
+        if rms == 0.0 or math.hypot(x, y) <= OFFSET_THRESHOLD * rms:
+            return
+        side = (
+            sum(one.x for one in self.displacements),
+            sum(one.y for one in self.displacements),
+        )
+        named = math.hypot(*side) > OFFSET_THRESHOLD * rms
+        unexplained = (x - self.deliberate[0], y - self.deliberate[1])
+        if not named and math.hypot(*unexplained) <= OFFSET_THRESHOLD * rms:
+            return
+        self.warned.add(id(element))
+        warnings.warn(
+            OffAxisWarning(
+                _off_axis_message(
+                    element, position, (x, y), rms, side, self.displacements, named
+                )
+            ),
+            stacklevel=4,
+        )
+
+
+def _off_axis_message(  # noqa: PLR0917 - one message from its parts
+    element: ThinLens | Aperture | TransmissionMask,
+    position: int,
+    offset: tuple[float, float],
+    rms: float,
+    side: tuple[float, float],
+    displacements: Sequence[_Displacement],
+    named: bool,
+) -> str:
+    """Return the text of an :class:`~solprop.exceptions.OffAxisWarning`.
+
+    - ``offset``: the beam's centroid from the path axis, m; ``rms`` its radius.
+    - ``side``: the ledger's summed displacement, m; ``named`` whether it is the
+      cause.
+    """
+    if isinstance(element, ThinLens):
+        name, what = _lens_label(element.focal_length), "the lens"
+        focal = element.focal_length
+        if isinstance(focal, float | int):
+            angle = (-offset[0] / focal, -offset[1] / focal)
+            consequence = f"the lens will steer it by {_vector(angle, 1e3, 'mrad')}"
+        else:
+            consequence = "the lens will steer it by -offset/f(omega), per frequency"
+    elif isinstance(element, Aperture):
+        outline = (
+            f"radius={element.radius:g} m" if element.shape is None else element.shape
+        )
+        name, what = f"Aperture({outline})", "the aperture"
+        consequence = "the aperture will clip it off-centre"
+    else:
+        name, what = "TransmissionMask", "the mask"
+        consequence = "the mask acts about the path axis, not about the beam"
+    # The centroid as a centre, its rounding-level component written as zero.
+    size = math.hypot(*offset)
+    x, y = (0.0 if abs(one) <= 1e-9 * size else one for one in offset)
+    centre = f"centre=({x:.4g}, {y:.4g})"
+    if named:
+        causes = " and ".join(one.cause for one in displacements)
+        ratio = math.hypot(*side) / rms
+        return (
+            f"{name} (element {position}) is centred on the optical axis, but "
+            f"{causes} displaced the beam by {_vector(side, 1e6, 'µm')} "
+            f"({ratio:.2f} of its rms radius, {rms * 1e6:.4g} µm); {consequence}. "
+            "To centre the beam, add Recentre() before "
+            f'{what} or use LinearPlate(..., displacement="recentre"); to keep '
+            f"the shift, give {what} {centre} m; if the offset is intended, pass "
+            "warn_offset=False."
+        )
+    ratio = math.hypot(*offset) / rms
+    return (
+        f"{name} (element {position}) is centred on the optical axis, but the "
+        f"beam's centroid is {_vector(offset, 1e6, 'µm')} off it ({ratio:.2f} of "
+        f"its rms radius, {rms * 1e6:.4g} µm), from the plane's field (for example "
+        f"walk-off in a preceding crystal run); {consequence}. To centre the beam, "
+        f"add Recentre() before {what}; to keep the offset, give {what} {centre} m; "
+        "if the offset is intended, pass warn_offset=False."
+    )
+
+
 def _sequence(
     state: SpatialState,
     elements: Sequence[object],
@@ -214,8 +404,10 @@ def _sequence(
     current = state
     reports: list[ElementReport] = []
     sources: list[str] = []
+    ledger = _OffAxisLedger()
     for position, item in enumerate(elements):
         element = _as_element(item, position)
+        ledger.check(element, current, position)
         if track and isinstance(element, FreeSpace) and element.frame_delay is None:
             phase, delay, source = _frame_term(
                 frame, element.medium, state.grid, element.distance
@@ -224,6 +416,7 @@ def _sequence(
             sources.append(f"item {position}: {source}")
         applied = element.apply(current)
         reports.append(dataclasses.replace(applied.report, position=position))
+        ledger.after(element, applied.report, position)
         current = applied.state
     if reports:
         energy_in = reports[0].energy_in
@@ -384,6 +577,18 @@ def transport(
         propagates it, an item is neither an element nor a transfer function, an
         element refuses, or a declared geometry disagrees with the transported
         axes.
+
+    Warns
+    -----
+    solprop.exceptions.OffAxisWarning
+        At most once per element and call, when a lens, aperture or mask with no
+        stated ``centre`` (and ``warn_offset`` true) meets a beam whose energy
+        centroid lies more than a tenth of its rms radius off the path axis
+        (SEP 62 Q3). An earlier element of the call that displaced the beam as a
+        side effect (a plate's reference branch, unless ``displacement="recentre"``;
+        :class:`~solprop.coupling.elements.Recentre` clears the record) is named;
+        an offset no element of the call explains is said to come with the plane's
+        field. A deliberate move (an ``Alignment``'s displacement) is neither.
 
     Examples
     --------
