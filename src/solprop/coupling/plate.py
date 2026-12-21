@@ -72,12 +72,17 @@ from solprop.coupling.elements import (
     ElementResult,
     SpatialState,
     _band,
+    _delay_crossing,
     _edge_share,
     _Extras,
     _flux,
+    _index,
     _measure,
+    _node_content,
     _report,
     _same_medium,
+    _spatial_crossing,
+    _to_field,
 )
 from solprop.crystal.face import FaceModel
 from solprop.crystal.medium import CrystalMedium, CrystalOrientation
@@ -325,6 +330,93 @@ class LinearPlate:
             float(np.asarray(central["shift_y"])[branch]),
         )
 
+    def _refuse_wrap(
+        self,
+        state: SpatialState,
+        central: dict[str, float | np.ndarray],
+        tau: float,
+        removed: tuple[float, float],
+    ) -> dict[str, float]:
+        """Refuse a plate whose branches would wrap round the time or space window.
+
+        The window is periodic, and the edge share of the output cannot see content
+        moved by a whole period: a differential delay of one temporal period, or a
+        lateral shift of one window left in the field, wraps cleanly. Each branch's
+        motion is therefore checked unwrapped, on the input: its share of the input
+        (the projection on the plate's eigen-axes at the carrier) is delayed by its
+        carrier group delay less the removed `tau`, and moved by its carrier
+        displacement less the `removed` shift (the one held or recentred). The share
+        so carried beyond the time window less its collar, or beyond the window less
+        its edge band, is refused above ``max(edge_tolerance, its share there
+        before)``, as a hand-over's translation and delay are
+        (:func:`~solprop.coupling.elements._delay_crossing`,
+        :func:`~solprop.coupling.elements._spatial_crossing`).
+
+        The estimate takes every frequency and column of a branch at its carrier
+        delay and displacement: approximate for a broadband or strongly dispersive
+        input, whose content spreads about them; the output's edge share, checked
+        after the plate, still catches the spreading. A radial plane holds no
+        displacement (the walk-off is averaged over the azimuth), so it is checked
+        in time only.
+
+        - Returns: the two shares as ``wrap_share_time`` and ``wrap_share_space``.
+        """
+        grid = state.grid
+        space = state.space
+        axes = eigen_axes(np.asarray(central["axes"]))
+        spectrum = state.spectrum
+        if state.n_pol == 1:
+            spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
+        # The axes are real, so the projection holds in either temporal convention.
+        parts = np.einsum("cpw,pj->jcw", spectrum, axes)
+        delays = np.asarray(central["delays"]) - tau
+        weights = np.asarray(space.spectral_weights)
+        power = np.stack(
+            [
+                weights @ np.abs(fourier.inverse(part, kind=grid.kind)) ** 2
+                for part in parts
+            ]
+        )
+        time_share, time_before = _delay_crossing(power, grid, list(delays))
+        budget = max(self.edge_tolerance, time_before)
+        if time_share > budget:
+            msg = (
+                f"the plate delays {time_share:.3e} of the input beyond the time "
+                f"window less its collar, above {budget:.3e}: the slow and fast "
+                f"branches move by {delays[0]:.3e} s and {delays[1]:.3e} s from the "
+                "removed delay, and the periodic window would wrap them back in; "
+                "enlarge the time window or state the reference delay nearer the "
+                "occupied branches"
+            )
+            raise CouplingError(msg)
+        space_share = 0.0
+        if isinstance(space, FreeGrid):
+            index = np.real(_index(state.medium, grid))
+            contents = np.stack(
+                [
+                    _node_content(
+                        space, grid, index, _to_field(space, part[:, None, :])
+                    )
+                    for part in parts
+                ]
+            )
+            shift_x = np.asarray(central["shift_x"]) - removed[0]
+            shift_y = np.asarray(central["shift_y"]) - removed[1]
+            moves = [(float(shift_x[j]), float(shift_y[j])) for j in (0, 1)]
+            space_share, space_before = _spatial_crossing(contents, space, moves)
+            budget = max(self.edge_tolerance, space_before)
+            if space_share > budget:
+                msg = (
+                    f"the plate moves {space_share:.3e} of the input beyond the window "
+                    f"less its outer band, above {budget:.3e}: the slow and fast "
+                    f"branches are left displaced by ({moves[0][0]:.3e}, "
+                    f"{moves[0][1]:.3e}) m and ({moves[1][0]:.3e}, {moves[1][1]:.3e}) "
+                    "m in the field, and the periodic window would wrap them back in; "
+                    "enlarge the window or hold the shift (displacement='origin')"
+                )
+                raise CouplingError(msg)
+        return {"wrap_share_time": time_share, "wrap_share_space": space_share}
+
     # ----------------------------------------------------------------- apply
 
     def apply(self, state: SpatialState) -> ElementResult:
@@ -367,6 +459,7 @@ class LinearPlate:
             shift_x, shift_y = side_x, side_y
         if self.displacement == "recentre":
             side_x = side_y = 0.0
+        wrap = self._refuse_wrap(state, central, tau, (shift_x, shift_y))
         n_a = np.real(self.outside.index(omega))
         weights = _sample_weights(state)
         spectrum = state.spectrum
@@ -434,7 +527,7 @@ class LinearPlate:
             "translation_x": float(translation[0]),
             "translation_y": float(translation[1]),
             "edge_share": edge,
-        }
+        } | wrap
         name = "isotropic" if isinstance(self.medium, SpatialMedium) else "crystal"
         tilt = 0.0 if self.tilt is None else float(self.tilt[1])
         report = _report(
