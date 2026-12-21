@@ -129,10 +129,10 @@ from solprop import fourier
 from solprop.constants import EPS0, C
 from solprop.coupling.elements import (
     SpatialState,
-    _centroid,
-    _edge_nodes,
+    _delay_crossing,
     _edge_share,
-    _nodes,
+    _translation_crossing,
+    _translation_factor,
 )
 from solprop.coupling.plane import (
     FieldPlane,
@@ -782,30 +782,24 @@ def _translated(
     ``k^(s) = -kappa`` of the conjugate (kernel) convention, ``exp(-i k^(s) .
     move)``, as :class:`~solprop.coupling.Alignment` applies it.
 
-    The translation is periodic, so a move by about a whole window would wrap the
-    beam back inside it unseen by the edge share; the unwrapped position, the field's
-    centroid in the window plus the move, is therefore checked first, on each axis,
-    against the window less its outer band.
+    The translation is periodic, so content moved off the window comes back inside
+    it unseen by the edge share. Before the move, the share of the input's content
+    whose translated node position, unwrapped, lies outside the window less its
+    outer band is therefore checked (:func:`~solprop.coupling.elements.
+    _spatial_crossing`, either axis, a corner once), against the same budget as
+    the edge test.
 
-    - Raises: TranslationError if the unwrapped centroid lies outside the window less
-      its outer band on either axis, or the move raises the field's share in the
-      window's outer band above :data:`_EDGE_TOLERANCE`.
+    - Raises: TranslationError if that share, or the moved field's share in the
+      window's outer band, exceeds ``max(_EDGE_TOLERANCE, the share there before)``.
     """
     if move == (0.0, 0.0):
         return field
     free = cast("FreeGrid", space)  # _refuse_plane keeps the plane wave out
     medium = cast("SpatialMedium", plane.medium)
     state = SpatialState(grid, free, field, medium)
-    _refuse_unwrapped(state, move)
+    _refuse_crossing(state, move)
     before = _edge_share(state)
-    factor = np.exp(
-        -1j
-        * (
-            np.tile(free.k_x, free.n_y) * move[0]
-            + np.repeat(free.k_y, free.n_x) * move[1]
-        )
-    )
-    moved = field * factor[:, None, None]
+    moved = field * _translation_factor(free, move)[:, None, None]
     after = _edge_share(SpatialState(grid, free, moved, medium))
     if after > max(_EDGE_TOLERANCE, before):
         msg = (
@@ -818,30 +812,24 @@ def _translated(
     return moved
 
 
-def _refuse_unwrapped(state: SpatialState, move: tuple[float, float]) -> None:
-    """Refuse a move whose unwrapped centroid leaves the window less its outer band.
+def _refuse_crossing(state: SpatialState, move: tuple[float, float]) -> None:
+    """Refuse a move that carries content out of the window less its outer band.
 
-    The limit on each axis is the largest coordinate of a node outside the outer
-    band (:func:`~solprop.coupling.elements._edge_nodes`); a line's y is zero.
+    The budget is ``max(_EDGE_TOLERANCE, the share outside it before)``: the edge
+    test's, so that a beam already reaching into the band may move as far as it
+    already is there, and no further.
     """
-    centre = _centroid(state)
-    x, y = _nodes(state.space)
-    inner = ~_edge_nodes(state.space)
-    for name, at, step, nodes in (
-        ("x", centre[0], move[0], x),
-        ("y", centre[1], move[1], y),
-    ):
-        limit = float(np.max(np.abs(nodes[inner])))
-        if abs(at + step) > limit:
-            msg = (
-                f"a plane member placed at its laboratory position ({move[0]:.3e}, "
-                f"{move[1]:.3e}) m from the run's axis puts its centroid at "
-                f"{name} = {at + step:.3e} m, outside the window less its outer band "
-                f"(|{name}| <= {limit:.3e} m); the periodic translation would wrap it "
-                "back in: widen the window or recentre the plane (Recentre) before "
-                "launching it"
-            )
-            raise TranslationError(msg)
+    crossing, before = _translation_crossing(state, move)
+    budget = max(_EDGE_TOLERANCE, before)
+    if crossing > budget:
+        msg = (
+            f"a plane member placed at its laboratory position ({move[0]:.3e}, "
+            f"{move[1]:.3e}) m from the run's axis carries {crossing:.3e} of its "
+            "energy beyond the window less its outer band (unwrapped), above "
+            f"{budget:.3e}; the periodic translation would wrap it back in: widen "
+            "the window or recentre the plane (Recentre) before launching it"
+        )
+        raise TranslationError(msg)
 
 
 def _refuse_delay(
@@ -853,10 +841,11 @@ def _refuse_delay(
 
     The re-referencing factor ``exp(i omega delay)`` (optics convention) moves the
     content later by `delay`, periodically in the time window. Refused when the
-    unwrapped arrival, the member's power centroid in time plus `delay`, lies
-    outside the window less its temporal collar, or when the delay raises the
-    member's power share in the collar above :data:`_EDGE_TOLERANCE` (and above its
-    share there before).
+    share of the member's power whose delayed sample time, unwrapped, lies outside
+    the window less its temporal collar
+    (:func:`~solprop.coupling.elements._delay_crossing`), or the delayed member's
+    power share in the collar, exceeds ``max(_EDGE_TOLERANCE, its share there
+    before)``. The power centroid plus the delay, the unwrapped arrival, is reported.
 
     - ``field``: Optics-convention samples before the re-referencing.
     - ``delay``: The member's delay from the run's time origin, s.
@@ -878,20 +867,21 @@ def _refuse_delay(
     total = float(np.sum(before))
     if total == 0.0:
         return
-    arrival = float(before @ t) / total + delay
+    crossing, prior = _delay_crossing(before[None], grid, [delay])
     after = power(field * np.exp(1j * omega * delay)[None, None, :])
     share = float(np.sum(after[outer])) / total
-    if collar.one_low <= arrival <= collar.one_high and share <= max(
-        _EDGE_TOLERANCE, float(np.sum(before[outer])) / total
-    ):
+    budget = max(_EDGE_TOLERANCE, prior)
+    if crossing <= budget and share <= budget:
         return
+    arrival = float(before @ t) / total + delay
     msg = (
         f"a plane member re-referenced to the run's time origin is delayed by "
-        f"{delay:.3e} s and arrives at {arrival:.3e} s, with {share:.3e} of its "
-        f"power in the time window's collar; the time window less its collar spans "
-        f"[{collar.one_low:.3e}, {collar.one_high:.3e}] s and the periodic delay "
-        "would wrap it: widen the time window, or launch the members from planes "
-        "whose references are closer"
+        f"{delay:.3e} s and arrives at {arrival:.3e} s (power centroid), carrying "
+        f"{crossing:.3e} of its power beyond the time window less its collar "
+        f"(unwrapped) and leaving {share:.3e} in the collar, above {budget:.3e}; the "
+        f"time window less its collar spans [{collar.one_low:.3e}, "
+        f"{collar.one_high:.3e}] s and the periodic delay would wrap it: widen the "
+        "time window, or launch the members from planes whose references are closer"
     )
     raise TranslationError(msg)
 

@@ -312,3 +312,111 @@ def test_uncalibrated_plane_members_are_not_combined():
         _realise(_plane(_signal()) + _plane(loose))
     # Alone, or beside an external member, a plane sets the run's time origin.
     _realise(_plane(loose) + PUMP)
+
+
+def _lobes(
+    positions: tuple[float, float],
+    energies: tuple[float, float],
+    *,
+    geometry: PlaneGeometry,
+    grid: FieldGrid = GRID,
+    delays: tuple[float, float] = (0.0, 0.0),
+    reference: PlaneReference | None = None,
+) -> FieldPlane:
+    """Two narrow lobes, at x `positions` (m) and times `delays` (s), on one plane."""
+    planes = [
+        FieldPlane.from_pulse(
+            SpatialPulse(
+                GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=energy, t0=delay),
+                40e-6,
+                jones=(1.0 + 0j, 0j),
+                displacement=(x, 0.0),
+            ),
+            grid,
+            geometry,
+            space=SPACE,
+            medium=AIR,
+            reference=reference,
+        )
+        for x, energy, delay in zip(positions, energies, delays, strict=True)
+    ]
+    # The lobes do not overlap, so their energies add.
+    return dataclasses.replace(
+        planes[0], samples=np.asarray(planes[0].samples) + planes[1].samples
+    )
+
+
+def test_a_lobe_translated_across_the_window_edge_is_refused():
+    # Two equal lobes at -0.8 and +0.8 mm, translated by +0.8 mm on a line of period
+    # 2.4 mm: the centroid lands at +0.8 mm and the wrapped lobe at -0.8 mm, so the
+    # centroid and the edge share both pass; half the energy has crossed the edge.
+    plane = _lobes(
+        (-0.8e-3, 0.8e-3), (1e-6, 1e-6), geometry=PlaneGeometry(0.0, held=(8e-4, 0))
+    )
+    with pytest.raises(TranslationError, match=r"carries 5\.0\d*e-01 .*wrap it back"):
+        _realise(_plane(plane))
+
+
+@pytest.mark.parametrize(("satellite", "refused"), [(1e-3, True), (1e-5, False)])
+def test_a_weak_satellite_across_the_edge_is_judged_against_the_budget(
+    satellite, refused
+):
+    # The main lobe on the axis moves to +0.5 mm, well inside; a satellite at
+    # +1.0 mm moves to +1.5 mm and would wrap to -0.9 mm. Its share is judged
+    # against max(1e-4, the share beyond the band before), here 1e-4.
+    share = satellite / (1.0 + satellite)
+    plane = _lobes(
+        (0.0, 1.0e-3),
+        (1e-6, satellite * 1e-6),
+        geometry=PlaneGeometry(0.0, held=(5e-4, 0.0)),
+    )
+    if refused:
+        with pytest.raises(TranslationError, match="wrap it back in") as caught:
+            _realise(_plane(plane))
+        # The share named is the satellite's, to its own tail inside the band.
+        carried = float(str(caught.value).split("carries ")[1].split(" ")[0])
+        assert carried == pytest.approx(share, rel=1e-3)
+    else:
+        _realise(_plane(plane))
+
+
+GRID_SHORT = FieldGrid.from_limits(1e-3, 800e-9, (650e-9, 1.0e-6), 0.9e-12)
+"""A 0.9 ps window (collar from +-0.45 ps) with a period of 1.156 ps."""
+
+
+def test_a_lobe_delayed_across_the_time_window_is_refused():
+    # Two equal pulses at -0.38 and +0.38 ps, re-referenced by +0.38 ps: the power
+    # centroid arrives at +0.38 ps, inside the window less its collar, and the late
+    # pulse would wrap to -0.40 ps, inside it too, so the arrival and the collar
+    # share both pass; half the power has crossed the window's end.
+    first = FieldPlane.from_pulse(
+        SpatialPulse(_pulse(), WAIST, jones=(1.0 + 0j, 0j)),
+        GRID_SHORT,
+        PlaneGeometry(0.0),
+        space=SPACE,
+        medium=AIR,
+    )
+    second = _lobes(
+        (0.0, 0.0),
+        (1e-6, 1e-6),
+        geometry=PlaneGeometry(0.0),
+        grid=GRID_SHORT,
+        delays=(-0.38e-12, 0.38e-12),
+        reference=PlaneReference(delay=0.38e-12),
+    )
+    launch = _plane(first) + _plane(second)
+    refused = r"arrives at 3\.8\d*e-13 s .*carrying 5\.0\d*e-01"
+    with pytest.raises(TranslationError, match=refused):
+        crystal_launch_state(
+            launch, GRID_SHORT, SPACE, BBO, ORIENTATION, frame=FRAME, thresholds=CONE
+        )
+    # Without the delay the same pair launches.
+    crystal_launch_state(
+        _plane(first) + _plane(dataclasses.replace(second, reference=PlaneReference())),
+        GRID_SHORT,
+        SPACE,
+        BBO,
+        ORIENTATION,
+        frame=FRAME,
+        thresholds=CONE,
+    )

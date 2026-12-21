@@ -35,7 +35,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol, cast, runtime_checkable
 
 import numpy as np
 from jaxtyping import Bool, Complex, Float
@@ -709,6 +709,119 @@ def _edge_share(state: SpatialState) -> float:
     if total == 0:
         return 0.0
     return float(np.sum(content[_edge_nodes(state.space)])) / total
+
+
+def _translation_factor(
+    space: FreeGrid, move: tuple[float, float]
+) -> Complex[np.ndarray, " n_modes"]:
+    """Return the per-column factor that moves stored content by `move`, m.
+
+    The optics translation ``exp(-i kappa . move)`` is, on the stored axis ``k^(s) =
+    -kappa`` of the conjugate (kernel) convention, ``exp(-i k^(s) . move)``: exact
+    and periodic in the DFT representation.
+    """
+    return np.exp(
+        -1j
+        * (
+            np.tile(space.k_x, space.n_y) * move[0]
+            + np.repeat(space.k_y, space.n_x) * move[1]
+        )
+    )
+
+
+def _inner_bounds(space: FreeGrid) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return the x and y ranges of the nodes outside the window's outer band, m.
+
+    The window less its edge band (:func:`_edge_nodes`); a line's y range is (0, 0).
+    """
+    x, y = _nodes(space)
+    inner = ~_edge_nodes(space)
+    return (
+        (float(np.min(x[inner])), float(np.max(x[inner]))),
+        (float(np.min(y[inner])), float(np.max(y[inner]))),
+    )
+
+
+def _outside_share(
+    content: Float[np.ndarray, " n"],
+    positions: Sequence[Float[np.ndarray, " n"]],
+    bounds: Sequence[tuple[float, float]],
+) -> float:
+    """Return the sum of `content` whose position lies outside `bounds` on any axis.
+
+    The union over the axes: content beyond two boundaries at once (a corner) counts
+    once.
+    """
+    outside = np.zeros(content.shape, dtype=bool)
+    for at, (low, high) in zip(positions, bounds, strict=True):
+        outside |= (at < low) | (at > high)
+    return float(np.sum(content[outside]))
+
+
+def _spatial_crossing(
+    contents: Float[np.ndarray, "n_parts n_nodes"],
+    space: FreeGrid,
+    moves: Sequence[tuple[float, float]],
+) -> tuple[float, float]:
+    """Return the shares that moves carry out of the window less its edge band.
+
+    A periodic translation by a move (m, x and y) wraps content that leaves the
+    window back inside it, where no edge test sees it. Each part's node content (a
+    branch of a plate, or the whole field) is moved by its own move, unwrapped; the
+    first share is the content whose moved node lies outside the window less its
+    edge band (:func:`_inner_bounds`), the union of either boundary (a corner counts
+    once), and the second the content outside it before any move, both relative to
+    the total. ``(0, 0)`` for a zero field. A line's y move is ignored.
+    """
+    total = float(np.sum(contents))
+    if total == 0:
+        return 0.0, 0.0
+    x, y = _nodes(space)
+    bounds = _inner_bounds(space)
+    line = isinstance(space, LineGrid)
+    crossing = sum(
+        _outside_share(part, (x + move[0], y + (0.0 if line else move[1])), bounds)
+        for part, move in zip(contents, moves, strict=True)
+    )
+    before = _outside_share(np.sum(contents, axis=0), (x, y), bounds)
+    return crossing / total, before / total
+
+
+def _translation_crossing(
+    state: SpatialState, move: tuple[float, float]
+) -> tuple[float, float]:
+    """Return :func:`_spatial_crossing` of a Cartesian state moved by `move`.
+
+    The node content is the reference measure of :func:`_edge_share`.
+    """
+    space = cast("FreeGrid", state.space)
+    index = np.real(_index(state.medium, state.grid))
+    content = _node_content(space, state.grid, index, _to_field(space, state.spectrum))
+    return _spatial_crossing(content[None], space, [move])
+
+
+def _delay_crossing(
+    power: Float[np.ndarray, "n_parts n_t"],
+    grid: TimeGrid,
+    delays: Sequence[float],
+) -> tuple[float, float]:
+    """Return the shares that delays carry out of the time window less its collar.
+
+    The temporal counterpart of :func:`_spatial_crossing`: each part's power in
+    time is delayed by its own delay (s, later for positive), unwrapped, against
+    the requested window ``[t_collar.one_low, t_collar.one_high]``.
+    """
+    total = float(np.sum(power))
+    if total == 0:
+        return 0.0, 0.0
+    t = np.asarray(grid.t, dtype=np.float64)
+    bounds = [(grid.t_collar.one_low, grid.t_collar.one_high)]
+    crossing = sum(
+        _outside_share(part, (t + delay,), bounds)
+        for part, delay in zip(power, delays, strict=True)
+    )
+    before = _outside_share(np.sum(power, axis=0), (t,), bounds)
+    return crossing / total, before / total
 
 
 def _round_trip_error(state: SpatialState) -> float:
@@ -1656,13 +1769,7 @@ class Alignment:
                 gradient=np.broadcast_to(slope * wavenumber, (x.size, wavenumber.size)),
             )
             current = result.state
-        shift = np.exp(
-            -1j
-            * (
-                np.tile(space.k_x, space.n_y) * self.displacement[0]
-                + np.repeat(space.k_y, space.n_x) * self.displacement[1]
-            )
-        )
+        shift = _translation_factor(space, self.displacement)
         moved = current.with_spectrum(shift[:, None, None] * current.spectrum)
         flux = _flux(state)
         measured_in = _measure(state, flux)
@@ -1769,10 +1876,7 @@ class Recentre:
         line = isinstance(space, LineGrid)
         if line:
             y = 0.0
-        shift = np.exp(
-            1j
-            * (np.tile(space.k_x, space.n_y) * x + np.repeat(space.k_y, space.n_x) * y)
-        )
+        shift = _translation_factor(space, (-x, -y))
         moved = state.with_spectrum(
             shift[:, None, None] * state.spectrum, held=(0.0, 0.0)
         )

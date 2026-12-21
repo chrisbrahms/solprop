@@ -24,6 +24,8 @@ from solprop.coupling.elements import (
     SpectralTransfer,
     ThinLens,
     TransmissionMask,
+    _inner_bounds,
+    _spatial_crossing,
 )
 from solprop.exceptions import CouplingError
 from solprop.grid import EnvelopeGrid, FreeGrid, LineGrid, RadialGrid
@@ -691,3 +693,26 @@ def test_naming_the_default_circle_records_nothing_new():
     named = Aperture(1e-3, model_error=0.1, shape="circle")
     assert named.shape is None
     assert serialise(named) == serialise(Aperture(1e-3, model_error=0.1))
+
+
+def test_a_translation_counts_content_across_a_corner_once():
+    # One node near the +x, +y corner of the window less its edge band, moved past
+    # both boundaries at once: its content counts once, not twice. A second node
+    # moved past x alone, and a third that stays inside, complete the account.
+    space = FreeGrid(radius_x=1e-3, n_x=32, radius_y=1e-3, n_y=32)
+    (low_x, high_x), (low_y, high_y) = _inner_bounds(space)
+    x, y = np.tile(space.x, space.n_y), np.repeat(space.y, space.n_x)
+    corner = np.argmin(np.hypot(x - high_x, y - high_y))
+    side = np.argmin(np.hypot(x - high_x, y))
+    centre = np.argmin(np.hypot(x, y))
+    content = np.zeros(space.n_x * space.n_y)
+    content[[corner, side, centre]] = (1.0, 2.0, 5.0)
+    move = (0.3 * (high_x - low_x), 0.3 * (high_y - low_y))
+    crossing, before = _spatial_crossing(content[None], space, [move])
+    # Exact: a sum of three of the eight units, divided by the total.
+    assert crossing == pytest.approx(3.0 / 8.0, rel=1e-15)
+    assert before == 0.0
+    # Two parts moved apart: only the part moved out counts.
+    parts = np.stack([content, content])
+    crossing, _ = _spatial_crossing(parts, space, [move, (0.0, 0.0)])
+    assert crossing == pytest.approx(3.0 / 16.0, rel=1e-15)
