@@ -25,8 +25,8 @@ laid out exactly as a free-space run's plane on the same grid.
 ``beta0`` (:func:`~solprop.translate.crystal.crystal_operator`), but its plane-
 reference record carries no frame. The plane's reference is therefore formed here
 from the record's ``beta1``: ``delay = tau_0 + beta1 (z - z_0)`` and ``phase =
-phi_0``, both calibrated, with ``(phi_0, tau_0)`` the record's origin and ``z_0`` the
-run's first position.
+phi_0``, each calibrated only where the origin is (``PlaneReference.plus``), with
+``(phi_0, tau_0)`` the record's origin and ``z_0`` the run's first position.
 
 **Geometry.** The exit plane continues the run's axis (SEP 62 Q3): its path origin
 is the run's axis advanced along its normal by the length run, ``z - z_0``, with the

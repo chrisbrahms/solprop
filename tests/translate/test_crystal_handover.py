@@ -158,6 +158,24 @@ def _relative(a: np.ndarray, b: np.ndarray) -> float:
 
 
 @pytest.mark.medium
+def test_exit_plane_keeps_an_uncalibrated_origin_uncalibrated(monkeypatch):
+    # Section 4.6: adding the frame's known delay cannot calibrate an unknown one, so
+    # an origin calibrated in phase only gives an exit calibrated in phase only.
+    output = _one(LENGTH)
+    metadata = cast("RunMetadata", output.metadata)
+    record = dict(cast("dict[str, object]", metadata.reference))
+    record["origin"] = {
+        **cast("dict[str, object]", record["origin"]),
+        "calibrated": ["phase"],
+    }
+    loose = dataclasses.replace(metadata, reference=record)
+    monkeypatch.setattr(output, "_metadata", loose)
+    plane, _ = crystal_exit(output, Face(AIR, "reflectionless"))
+    assert plane.reference.calibrated == ("phase",)
+    assert plane.reference.delay == pytest.approx(_beta1(output) * LENGTH, rel=1e-12)
+
+
+@pytest.mark.medium
 @pytest.mark.parametrize("model", ["reflectionless", "fresnel"])
 def test_exit_plane_is_a_field_plane_outside(model):
     # Section 4.6: a line plane in air, V/m, its reference the frame's delay over the
