@@ -56,6 +56,16 @@ def test_a_plane_s_geometry_is_right_handed():
     assert not geometry.oriented_as(PlaneGeometry(0.1))
 
 
+def test_a_held_shift_is_storage_not_a_different_path():
+    # SEP 62 section 4.8: two planes on one path that store the beam differently
+    # are on the same path; as ports they are not the same entrance.
+    centred = PlaneGeometry(0.0)
+    held = PlaneGeometry(0.0, held=(1e-5, 0.0))
+    assert held.on_path_of(centred)
+    assert not held.oriented_as(centred)
+    assert not PlaneGeometry(0.0, origin=(1e-5, 0.0, 0.0)).on_path_of(centred)
+
+
 @pytest.mark.parametrize(
     "changes",
     [

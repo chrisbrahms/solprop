@@ -22,12 +22,22 @@ from typing import cast
 import numpy as np
 import pytest
 from optmat.solid.models.registry import default_model
+from scipy.integrate import quad
+from scipy.special import j0, jn_zeros
 
 from backends.crystal_runs import mixed_matching_angle
 from builders import one_pole_index, uniaxial_medium
 from crystal_route_cases import THRESHOLDS
 from solprop.constants import C
-from solprop.coupling import FieldPlane, FreeSpace, transport
+from solprop.coupling import (
+    CouplingModel,
+    FieldPlane,
+    FreeSpace,
+    ThinLens,
+    couple,
+    transport,
+)
+from solprop.coupling.remap import regrid
 from solprop.crystal import (
     CrystalFrame,
     CrystalLaunch,
@@ -37,7 +47,12 @@ from solprop.crystal import (
 from solprop.crystal.face import Face
 from solprop.driver import Simulation, SimulationSettings
 from solprop.driver.routes.crystal import CrystalSpec
-from solprop.exceptions import OutputError, ProcessingError, TranslationError
+from solprop.exceptions import (
+    CouplingError,
+    OutputError,
+    ProcessingError,
+    TranslationError,
+)
 from solprop.grid import FieldGrid, FreeGrid, LineGrid
 from solprop.output import MemoryOutput
 from solprop.output.metadata import RunMetadata
@@ -462,3 +477,123 @@ def test_exit_on_another_run_is_refused():
     )  # fmt: skip
     with pytest.raises(ProcessingError, match="not a crystal run"):
         field_plane(simulation.run(), exit=Face(AIR, "reflectionless"))
+
+
+# --- V13: crystal -> fibre ----------------------------------------------------------
+
+ARGON = SpatialMedium("Ar", 3.0)
+"""The capillary's gas, and the medium the crystal exits into."""
+
+
+@pytest.mark.medium
+def test_v13_a_crystal_exit_focused_into_a_capillary():
+    # V13: a Gaussian through 50 um of zero-tensor BBO (an o wave, polarised along
+    # x), a reflectionless exit into argon, a thin lens at the exit and the free
+    # space to its focus, then couple into a 75 um capillary's HE11 mode. The
+    # reference is the Gaussian-Bessel overlap of the coupling chapter's example,
+    # by quadrature, bin by bin for the beam the ABCD law gives at the port (the
+    # crystal, the face, the lens and the gap), weighted by the incident spectrum.
+    waist, crystal, core = 50e-6, 50e-6, 75e-6
+    rotation = CrystalOrientation.from_wave_normal(math.radians(29.2), 0.0).rotation
+    # Turned by 90 deg about z: the o wave is polarised along x, the port's.
+    quarter = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    simulation = Simulation.from_crystal(
+        FieldGrid.from_limits(crystal, 800e-9, (600e-9, 1.1e-6), 200e-15),
+        FreeGrid(150e-6, 32, 150e-6, 32),
+        _bbo(),
+        CrystalOrientation(quarter @ rotation),
+        CrystalLaunch.ordinary(
+            SpatialPulse(
+                GaussianPulse(wavelength=800e-9, fwhm=40e-15, energy=1e-6), waist
+            )
+        ),
+        thresholds=THRESHOLDS,
+        settings=SimulationSettings(
+            backend="numpy_ref", controller=PIController(rtol=1e-6, atol=0.0), n_save=2
+        ),
+        mask_warning=None,
+        frame=CrystalFrame.branch("ordinary", wavelength=800e-9),
+        absorber=False,
+        spatial_absorber=False,
+        launch_budget=1e-3,
+    )
+    output = cast("MemoryOutput", simulation.run(progress="none"))
+    plane, _ = crystal_exit(output, Face(ARGON, "reflectionless"))
+    # The lens focuses the 50 um waist to 0.5 a = 37.5 um at 800 nm.
+    omega0 = 2 * math.pi * C / 800e-9
+    n_gas = float(np.real(ARGON.index(np.array([omega0])))[0])
+    rayleigh = math.pi * waist**2 * n_gas / 800e-9
+    focal = rayleigh / math.sqrt((waist / (0.5 * core)) ** 2 - 1)
+    gap = focal / (1 + (focal / rayleigh) ** 2)
+    focused, _ = transport(
+        plane, [ThinLens(focal, model_error=0.05), FreeSpace(gap, ARGON)]
+    )
+    receiver = Simulation.from_capillary(
+        core,
+        1e-3,
+        "Ar",
+        3.0,
+        wavelength=800e-9,
+        wavelength_limits=(700e-9, 920e-9),
+        trange=400e-15,
+        fwhm=40e-15,
+        energy=1e-6,
+        modes=1,
+        n_save=2,
+        noise=None,
+        envelope=True,
+        plasma=False,
+        backend="numpy_ref",
+    )
+    port = receiver.input_port()
+    moved, _ = regrid(focused, port.grid, truncate=True, crop_band=True)
+    model = CouplingModel("scalar_paraxial", model_error=0.05)
+    # The exit plane's path origin is the run's axis advanced by the crystal, and
+    # the lens and the gap advance it again; the port sits at the capillary's own
+    # origin. The two are one plane only once the caller says so.
+    assert moved.geometry.origin == pytest.approx((0.0, 0.0, crystal + gap), rel=1e-12)
+    with pytest.raises(CouplingError, match="oriented differently"):
+        couple(moved, port, model=model)
+    at_port = dataclasses.replace(
+        moved, geometry=dataclasses.replace(moved.geometry, origin=port.geometry.origin)
+    )
+    report = couple(at_port, port, model=model).report
+    incident = np.asarray(report.incident)
+    omega = np.asarray(port.grid.omega)
+    first_zero = float(jn_zeros(0, 1)[0])
+    # In units of the core radius, s = r / a: the area factors a^2 cancel.
+    mode_norm = quad(lambda s: j0(first_zero * s) ** 2 * s, 0, 1, epsabs=0.0)[0]
+    ordinary = _bbo().permittivity[0]
+    overlap = np.zeros_like(incident)
+    for k in np.flatnonzero(incident > 1e-6 * np.max(incident)):
+        k0 = omega[k] / C
+        n_m = float(np.real(ARGON.index(omega[k : k + 1]))[0])
+        n_o = float(np.real(ordinary.index(omega[k : k + 1]))[0])
+        q = (crystal + 1j * n_o * k0 * waist**2 / 2) * n_m / n_o  # through the face
+        q = 1 / (1 / q - 1 / focal) + gap
+        # The beam exp(-i k r^2 / 2q) at r = s a.
+        curvature = n_m * k0 * core**2 / (2 * q)
+
+        def beam(s, curvature=curvature):
+            return np.exp(-1j * curvature * s * s)
+
+        parts = [
+            quad(
+                lambda s, part=part: part(beam(s) * j0(first_zero * s) * s),
+                0,
+                1,
+                epsabs=0.0,
+                epsrel=1e-12,
+            )[0]
+            for part in (np.real, np.imag)
+        ]
+        power = quad(lambda s: abs(beam(s)) ** 2 * s, 0, 20, epsabs=0.0)[0]
+        overlap[k] = (parts[0] ** 2 + parts[1] ** 2) / (power * mode_norm)
+    expected = float(np.sum(incident * overlap) / np.sum(incident[overlap > 0]))
+    captured = report.captured_energy
+    assert captured is not None
+    # Measured -8.8e-6 relative: the grid's sampling of the 37.5 um focus (dx = 9.4
+    # um), the paraxial lens and ABCD law against the exact propagation, and the
+    # bins below 1e-6 of the peak left out of the reference (1.4e-7 of the energy).
+    assert captured / report.incident_energy == pytest.approx(expected, rel=1e-4)
+    assert expected == pytest.approx(0.907, abs=1e-3)

@@ -20,6 +20,7 @@ physics of each piece is qualified by its own module's tests; these check the se
 between them.
 """
 
+import dataclasses
 import math
 from collections.abc import Mapping
 from typing import cast
@@ -42,8 +43,10 @@ from solprop.coupling import (
     CouplingReport,
     FieldPlane,
     FreeSpace,
+    LinearPlate,
     Outcouple,
     PlaneGeometry,
+    Recentre,
     SpectralTransfer,
     ThinLens,
     couple,
@@ -51,12 +54,12 @@ from solprop.coupling import (
 )
 from solprop.coupling.transport import TransportReport
 from solprop.driver import Simulation, SimulationSettings
-from solprop.exceptions import CouplingError
+from solprop.exceptions import CouplingError, OffAxisWarning
 from solprop.grid import EnvelopeGrid, FieldGrid, FreeGrid, RadialGrid
 from solprop.modes import StepIndexMode
 from solprop.nonlinear.optmat_rates import OptmatRate
 from solprop.nonlinear.responses import KerrResponse, PlasmaResponse
-from solprop.physdata import gamma3
+from solprop.physdata import SellmeierGlass, gamma3
 from solprop.processing import field_plane
 from solprop.pulses import GaussianPulse, SpatialPulse
 from solprop.spatial import SpatialMedium
@@ -854,3 +857,124 @@ def test_spm_then_a_compressor_and_a_4f_relay_into_a_second_capillary():
             )
             assert record["model"] == "scalar_paraxial"
     assert peaks["compressed"] > 1.8 * peaks["uncompressed"]
+
+
+# ------------------------------------------------- a fibre port acts about the axis
+#
+# SEP 62 section 4.8: how a plane stores a displacement has no physical effect, and
+# a port, like every position-dependent element, acts about the path axis. A plane
+# holding a shift is translated by it into the port's coordinates before the overlap.
+
+GLASS = SpatialMedium(
+    material=SellmeierGlass(
+        name="BK7 (illustrative)",
+        source="illustrative",
+        wavelength_range=(2e-7, 5e-6),
+        citation="Schott's Sellmeier form; illustrative test values",
+        poles=(
+            (1.03961212, math.sqrt(0.00600069867)),
+            (0.231792344, math.sqrt(0.0200179144)),
+            (1.01046945, math.sqrt(103.560653)),
+        ),
+    )
+)
+
+
+def _at_port(plane: FieldPlane, port) -> FieldPlane:
+    """The plane declared on the port's plane: its path origin moved to the port's.
+
+    A plate advances the path origin by ``d cos(alpha)``; the capillary's port sits
+    at its own origin, so the caller states that the two planes coincide.
+    """
+    geometry = dataclasses.replace(plane.geometry, origin=port.geometry.origin)
+    return dataclasses.replace(plane, geometry=geometry)
+
+
+def _through_plate(port, displacement, after=()):
+    beam = SpatialPulse(
+        GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=1e-6), 37.5e-6
+    )
+    plane = FieldPlane.from_pulse(
+        beam,
+        port.grid,
+        PlaneGeometry(0.0),
+        space=FreeGrid(150e-6, 48, 150e-6, 48),
+        medium=ARGON,
+    )
+    # 0.5 mm of glass at 0.1 rad displaces the beam by about 17 um in x.
+    plate = LinearPlate(
+        GLASS,
+        0.5e-3,
+        ARGON,
+        "reflectionless",
+        tilt=("y", 0.1),
+        displacement=displacement,
+    )
+    out, report = transport(plane, [plate, *after])
+    return _at_port(out, port), report.elements[0].diagnostics
+
+
+def test_a_tilted_plate_couples_the_same_beam_in_either_storage(receiving_capillary):
+    _, port = receiving_capillary
+    window, diagnostics = _through_plate(port, "window")
+    origin, _ = _through_plate(port, "origin")
+    assert origin.geometry.held[0] == pytest.approx(
+        diagnostics["side_shift_x"], rel=1e-12
+    )
+    assert window.geometry.held == (0.0, 0.0)
+    # Held off the axis, the port warns of the plate's displacement; stored in the
+    # window it cannot be told from a deliberate one, and is coupled as it is.
+    with pytest.warns(OffAxisWarning, match=r"centroid is \(\+16\.9\d*, \+0\) µm"):
+        held = couple(origin, port, model=SCALAR)
+    stored = couple(window, port, model=SCALAR)
+    first = np.asarray(held.launch.samples)
+    second = np.asarray(stored.launch.samples)
+    # The translations are exact in the DFT: the two agree to the overlap's rounding.
+    assert np.linalg.norm(first - second) <= 1e-12 * np.linalg.norm(first)
+    assert held.report.captured_energy == pytest.approx(
+        stored.report.captured_energy, rel=1e-12
+    )
+    centred = couple(
+        FieldPlane.from_pulse(
+            SpatialPulse(
+                GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=1e-6), 37.5e-6
+            ),
+            port.grid,
+            PlaneGeometry(0.0),
+            space=FreeGrid(150e-6, 48, 150e-6, 48),
+            medium=ARGON,
+        ),
+        port,
+        model=SCALAR,
+    )
+    # The displaced beam couples less than the centred one, in either storage.
+    full, displaced = centred.report.efficiency, stored.report.efficiency
+    assert full is not None and displaced is not None
+    # Measured 0.8222 displaced.
+    assert full - displaced > 0.1
+
+
+def test_the_same_beam_recentred_couples_alike_in_either_storage(receiving_capillary):
+    _, port = receiving_capillary
+    window, _ = _through_plate(port, "window", [Recentre()])
+    origin, _ = _through_plate(port, "origin", [Recentre()])
+    assert window.geometry.held == origin.geometry.held == (0.0, 0.0)
+    first = np.asarray(couple(origin, port, model=SCALAR).launch.samples)
+    second = np.asarray(couple(window, port, model=SCALAR).launch.samples)
+    assert np.linalg.norm(first - second) <= 1e-12 * np.linalg.norm(first)
+
+
+def test_a_held_shift_that_would_wrap_into_the_port_is_refused(receiving_capillary):
+    # A held shift of one window period (0.3 mm) translates the beam onto itself.
+    _, port = receiving_capillary
+    plane = FieldPlane.from_pulse(
+        SpatialPulse(
+            GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=1e-6), 37.5e-6
+        ),
+        port.grid,
+        PlaneGeometry(0.0, held=(300e-6, 0.0)),
+        space=FreeGrid(150e-6, 48, 150e-6, 48),
+        medium=ARGON,
+    )
+    with pytest.raises(CouplingError, match="would wrap it back in"):
+        couple(plane, port, model=SCALAR)

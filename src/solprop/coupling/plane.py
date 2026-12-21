@@ -382,6 +382,27 @@ class PlaneGeometry:
         value = np.cross(np.asarray(self.normal), np.asarray(self.x_axis))
         return (float(value[0]), float(value[1]), float(value[2]))
 
+    def on_path_of(self, other: "PlaneGeometry") -> bool:
+        """Return whether two planes share their path: origin, normal and axes.
+
+        The held shift is not compared: it is how a plane stores its beam's
+        displacement, with no physical effect (SEP 62 section 4.8).
+
+        Parameters
+        ----------
+        other : PlaneGeometry
+            The other plane.
+
+        Returns
+        -------
+        bool
+            True when origin, normal and x axis agree to rounding.
+        """
+        return all(
+            np.allclose(getattr(self, name), getattr(other, name), rtol=0.0, atol=1e-12)
+            for name in ("origin", "normal", "x_axis")
+        )
+
     def oriented_as(self, other: "PlaneGeometry") -> bool:
         """Return whether two planes share their normal, axes, origin and held shift.
 

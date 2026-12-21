@@ -24,8 +24,9 @@ section "Coupling between different representations".
 """
 
 import math
+import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal, cast
 
@@ -39,6 +40,13 @@ from solprop._process import host_blas
 from solprop.adiabatic import AdiabaticAdmission
 from solprop.constants import EPS0, C
 from solprop.coupling import _leaky
+from solprop.coupling.elements import (
+    SpatialState,
+    _beam_offset,
+    _edge_share,
+    _translation_crossing,
+    _translation_factor,
+)
 from solprop.coupling.envelopes import (
     CAPILLARY_ENVELOPE,
     STEP_INDEX_BEAM_ENVELOPE,
@@ -60,7 +68,8 @@ from solprop.coupling.port import (
     check_same_medium,
     occupied_outside,
 )
-from solprop.exceptions import CouplingError
+from solprop.coupling.transport import OFFSET_THRESHOLD
+from solprop.exceptions import CouplingError, OffAxisWarning
 from solprop.grid import FreeGrid, LineGrid, RadialGrid
 
 __all__ = [
@@ -82,6 +91,10 @@ Cholesky factor of a Gram whose condition is checked; 1e-10 is well above that
 rounding and well below any model defect worth naming.
 """
 
+_EDGE_TOLERANCE = 1e-4
+"""The share of a plane translated onto its path axis allowed to cross into or beyond
+the window's outer band: :class:`~solprop.coupling.FreeSpace`'s default
+``edge_tolerance``, as at a crystal hand-over."""
 _OCCUPIED = 1e-14
 """Share of the peak bin's energy below which a bin is not occupied.
 
@@ -370,6 +383,11 @@ def couple(
     qualified for is refused by name; nothing restores energy the target does not
     take, and nothing is rescaled.
 
+    The port acts about the plane's path axis (SEP 62 section 4.8): a plane that
+    holds a shift is translated by it into the port's coordinates first, exactly,
+    so the storage of a displacement changes nothing; a guide's port then warns
+    (:class:`~solprop.exceptions.OffAxisWarning`) of a beam held off its axis.
+
     ``same_basis``
         Exact recovery: a copy for an identical basis; a declared
         :class:`~solprop.coupling.models.BasisChange`; or, for a general modal
@@ -403,14 +421,25 @@ def couple(
     CouplingError
         If the port does not admit the model, the lattice, orientation or band
         differ, a line plane is coupled into anything but a line run's identical
-        basis, the pair is not one the model is qualified for, or an admission
-        item or the total budget is exceeded.
+        basis, a held shift would wrap the field round its window, the pair is not
+        one the model is qualified for, or an admission item or the total budget
+        is exceeded.
+
+    Warns
+    -----
+    solprop.exceptions.OffAxisWarning
+        When a plane held off its path axis meets a guide's port, its energy
+        centroid more than a tenth of its rms radius from the axis.
     """
     if model.kind not in port.models:
         msg = f"this port admits {port.models}, not {model.kind}"
         raise CouplingError(msg)
     _check_common(plane, port)
     _refuse_line(plane, port, model)
+    held = plane.geometry.held
+    plane = _on_port_axis(plane)
+    if model.kind != "same_basis" and held != (0.0, 0.0):
+        _warn_off_axis(plane)
     if model.kind == "same_basis":
         samples, report = _same_basis(plane, port, model)
     elif model.kind == "scalar_paraxial":
@@ -425,6 +454,87 @@ def couple(
         port, samples, plane.reference.minus(port.frame), model.kind, provenance
     )
     return CouplingResult(launch, report)
+
+
+def _on_port_axis(plane: FieldPlane) -> FieldPlane:
+    """Return a Cartesian or line plane with its window centred on its path axis.
+
+    A port acts about the path axis (SEP 62 section 4.8): the modal overlaps are
+    formed about the window centre, so a field stored with a held shift is first
+    translated by it, the exact ``exp(-i kappa . held)`` of the optics convention
+    (periodic in the DFT representation, as at a crystal hand-over), and the shift
+    cleared. A line moves in x only; a radial plane holds no shift.
+
+    - Raises: CouplingError if the plane has no medium to weigh its content, or the
+      translation would carry more than ``max(_EDGE_TOLERANCE, the share there
+      before)`` of the field beyond the window less its edge band (where the
+      periodic translation would wrap it back in), or into the edge band.
+    """
+    held = plane.geometry.held
+    if held == (0.0, 0.0):
+        return plane
+    if plane.medium is None:
+        msg = (
+            "a plane that holds a shift is translated onto its path axis before the "
+            "port, which weighs its content in its medium: build the plane with its "
+            "medium"
+        )
+        raise CouplingError(msg)
+    space = cast("FreeGrid", plane.basis.space)
+    kind = plane.grid.kind
+    internal = fourier.spectrum_to_internal(plane.samples, kind=kind)
+    state = SpatialState(plane.grid, space, internal, plane.medium)
+    move = (held[0], 0.0 if isinstance(space, LineGrid) else held[1])
+    crossing, before = _translation_crossing(state, move)
+    moved = state.with_spectrum(
+        internal * _translation_factor(space, move)[:, None, None]
+    )
+    edge, prior = _edge_share(moved), _edge_share(state)
+    if crossing > max(_EDGE_TOLERANCE, before) or edge > max(_EDGE_TOLERANCE, prior):
+        msg = (
+            f"the plane's held shift ({held[0]:.3e}, {held[1]:.3e}) m, translated "
+            "into its window to put the window on the port's axis, carries "
+            f"{crossing:.3e} of its energy beyond the window less its outer band "
+            f"and leaves {edge:.3e} in the band (budget {_EDGE_TOLERANCE:g}): the "
+            "periodic translation would wrap it back in. Widen the window, or "
+            "recentre the beam (Recentre) before the port"
+        )
+        raise CouplingError(msg)
+    samples = fourier.spectrum_to_optics(moved.spectrum, kind=kind)
+    geometry = replace(plane.geometry, held=(0.0, 0.0))
+    return replace(plane, samples=samples, geometry=geometry)
+
+
+def _warn_off_axis(plane: FieldPlane) -> None:
+    """Warn when a guide's port, on the path axis, meets a beam held off it.
+
+    Called for a plane that held a shift, now translated onto its path axis: a
+    shift is held only by an element's side effect (a plate's displacement under
+    ``"origin"``), never by a deliberate move. The beam's offset is its energy
+    centroid from the path axis, as before a lens in
+    :func:`~solprop.coupling.transport.transport`; nothing is said within
+    :data:`~solprop.coupling.transport.OFFSET_THRESHOLD` rms radii. A displacement
+    stored in the window cannot be told from a deliberate one here (the
+    transport's ledger lives in one call), and is coupled without a warning.
+    """
+    space = plane.basis.space
+    if not isinstance(space, FreeGrid) or plane.medium is None:
+        return
+    internal = fourier.spectrum_to_internal(plane.samples, kind=plane.grid.kind)
+    x, y, rms = _beam_offset(SpatialState(plane.grid, space, internal, plane.medium))
+    size = math.hypot(x, y)
+    if rms == 0.0 or size <= OFFSET_THRESHOLD * rms:
+        return
+    # A rounding-level component is written as zero, as transport's warning does.
+    x, y = (0.0 if abs(one) <= 1e-9 * size else one for one in (x, y))
+    msg = (
+        "the port is centred on the plane's path axis, but the beam's centroid is "
+        f"({x * 1e6:+.4g}, {y * 1e6:+.4g}) µm off it ({size / rms:.2f} "
+        f"of its rms radius, {rms * 1e6:.4g} µm), so it couples as a displaced beam. "
+        "To centre it, add Recentre() before the port, or use LinearPlate(..., "
+        'displacement="recentre") for a plate\'s displacement'
+    )
+    warnings.warn(OffAxisWarning(msg), stacklevel=4)
 
 
 def _refuse_line(plane: FieldPlane, port: InputPort, model: CouplingModel) -> None:
@@ -455,7 +565,7 @@ def _check_common(plane: FieldPlane, port: InputPort) -> None:
     ):
         msg = "the plane's temporal lattice is not the port's: regrid it first"
         raise CouplingError(msg)
-    if not plane.geometry.oriented_as(port.geometry):
+    if not plane.geometry.on_path_of(port.geometry):
         msg = "the plane and the entrance are oriented differently"
         raise CouplingError(msg)
     outside = occupied_outside(plane.samples, port.grid)
