@@ -52,10 +52,19 @@ held or in the window (zero under ``"recentre"``), is reported as
 cause when a lens, aperture or mask centred on the path axis meets the beam off it
 (:class:`~solprop.exceptions.OffAxisWarning`).
 
+**A branch degeneracy.** At an optic axis the speed-ordered branches cross with a
+kink, and neither has a unique delay or displacement at the central column; the
+one-sided differences then disagree, and a branch-based reference or displacement is
+refused (``_KINK``). A stated group delay with ``displacement="window"`` names no
+branch and is admitted; the Jones transfer is exact either way.
+
 **The window.** Like any propagation the plate moves content laterally in the
 window. The prototype has no ray (Nyquist) test like
 :class:`~solprop.coupling.FreeSpace`'s; it reports the output's share in the window's
-outer band as ``edge_share`` and refuses a share above ``edge_tolerance``.
+outer band as ``edge_share`` and refuses a share above ``edge_tolerance``. The
+periodic window wraps content moved by a whole period unseen by that share, so each
+branch's carrier delay and the displacement it leaves in the field are checked first,
+unwrapped, on the input (``wrap_share_time``, ``wrap_share_space``).
 """
 
 import math
@@ -102,6 +111,19 @@ _STEP = 1e-5
 """Relative step of the central differences in frequency and in kappa / k."""
 _CHUNK = 2**16
 """Samples per chunk of the plate's solve."""
+_KINK = 1e-3
+"""The largest disagreement of a branch's one-sided slopes at the central column.
+
+In frequency as a group-index mismatch (the delay mismatch over ``d / c``), in
+``kappa`` as an angle (the displacement mismatch over ``d``). For a smooth branch the
+one-sided differences differ by their truncation, the step times the curvature:
+``h omega_0 GDD / (d / c)``, about 3e-7 for glass, and ``h / n`` paraxially, about
+7e-6, so the threshold is a hundred times the larger. At a conical point of a
+biaxial plate (an optic axis), ``K = K_0 + a q +- b |q|`` has one-sided slopes ``a
++- b`` at any step, a mismatch ``2b`` of the cone's angle (1e-1 for principal
+indices 1.5, 1.6, 1.7); a cone narrow enough to pass leaves the branch displacement
+ambiguous by under ``1e-3 d``, a micrometre per millimetre.
+"""
 
 
 class RadialPlateWarning(SolpropWarning):
@@ -296,6 +318,11 @@ class LinearPlate:
         delays = (phase[2] - phase[0]) / (2 * h * omega0)
         shift_x = -(phase[4] - phase[3]) / (2 * h * k)
         shift_y = -(phase[6] - phase[5]) / (2 * h * k)
+        # The centred differences cannot see a kink (a conical point gives the mean
+        # of the two one-sided slopes at every step): compare the one-sided ones.
+        kink_delay = np.abs(phase[2] - 2 * phase[1] + phase[0]) / (h * omega0)
+        kink_x = np.abs(phase[4] - 2 * phase[1] + phase[3]) / (h * k)
+        kink_y = np.abs(phase[6] - 2 * phase[1] + phase[5]) / (h * k)
         return {
             "phase": phase[1],
             "delays": delays,
@@ -305,7 +332,36 @@ class LinearPlate:
             "round_trip": 2 * delays,
             "axes": transfer.axes[1],
             "translation": self.thickness * normal,
+            "kink_delay": float(np.max(kink_delay)) * C / self.thickness,
+            "kink_shift": float(np.max(np.maximum(kink_x, kink_y))) / self.thickness,
         }
+
+    def _refuse_degeneracy(self, central: dict[str, float | np.ndarray]) -> None:
+        """Refuse a branch-based reference or shift at a branch degeneracy.
+
+        Where the central column lies on an optic axis, the speed-ordered branches
+        cross with a kink and neither has a unique delay or displacement there
+        (:data:`_KINK`); the Jones transfer stays exact (SEP 62 section 4.7), so a
+        stated reference delay with the displacement left in the field is admitted.
+        """
+        stated = isinstance(self.reference, float | int) and not isinstance(
+            self.reference, bool
+        )
+        if stated and self.displacement == "window":
+            return
+        delay, shift = float(central["kink_delay"]), float(central["kink_shift"])
+        if max(delay, shift) <= _KINK:
+            return
+        msg = (
+            "the plate's central column lies at a branch degeneracy (an optic axis): "
+            "the one-sided slopes of a branch's phase disagree by "
+            f"{shift:.3e} rad in its displacement and {delay:.3e} in its group "
+            f"index, above {_KINK:g}, so no branch has a unique displacement or "
+            "delay there. State the reference group delay (reference=<seconds>) "
+            "and keep the displacement in the field (displacement='window'); the "
+            "plate's Jones transfer itself is exact"
+        )
+        raise CouplingError(msg)
 
     def _affine(
         self, central: dict[str, float | np.ndarray], omega0: float
@@ -438,7 +494,9 @@ class LinearPlate:
         CouplingError
             If the plate is invalid, not in the plane's medium, tilted on a
             radial plane or about any axis but y on a line plane, its central
-            column does not propagate, or the output fills the window's outer band
+            column does not propagate or lies at a branch degeneracy while the
+            reference or the displacement is a branch's, a branch would wrap round
+            the time or space window, or the output fills the window's outer band
             beyond `edge_tolerance`.
         """
         self._validate(state)
@@ -447,6 +505,7 @@ class LinearPlate:
         omega = np.asarray(grid.omega)[band]
         rotation = self._rotation()
         central = self._central(float(grid.omega0), rotation)
+        self._refuse_degeneracy(central)
         phi, tau, side_x, side_y = self._affine(central, float(grid.omega0))
         if isinstance(state.space, LineGrid):
             side_y = 0.0  # a line has no y origin: a crystal's y walk-off is moot
@@ -527,6 +586,8 @@ class LinearPlate:
             "translation_x": float(translation[0]),
             "translation_y": float(translation[1]),
             "edge_share": edge,
+            "branch_kink_delay": float(central["kink_delay"]),
+            "branch_kink_shift": float(central["kink_shift"]),
         } | wrap
         name = "isotropic" if isinstance(self.medium, SpatialMedium) else "crystal"
         tilt = 0.0 if self.tilt is None else float(self.tilt[1])

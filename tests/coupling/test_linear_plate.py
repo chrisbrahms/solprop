@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from scipy.interpolate import CubicSpline
 
+from builders import biaxial_medium, uniaxial_medium
 from solprop.constants import C
 from solprop.coupling import (
     FieldPlane,
@@ -30,6 +31,7 @@ from solprop.coupling import (
     transport,
 )
 from solprop.crystal import CrystalMedium, CrystalOrientation
+from solprop.crystal.gauge import optic_axes
 from solprop.crystal.plate import plate_transfer, tilt_rotation
 from solprop.exceptions import CouplingError
 from solprop.fourier import spectrum_to_internal
@@ -841,3 +843,110 @@ def test_a_one_window_shift_left_in_the_field_is_refused():
     # The lateral colour over the band moves the centroid from the carrier's
     # displacement (measured 3.9e-5).
     assert shift == pytest.approx(d * _bk7_shift_per_thickness(alpha), rel=1e-4)
+
+
+# --------------------------------------------------------------- a branch degeneracy
+#
+# At an optic axis the speed-ordered branches cross. A biaxial plate's conical point,
+# K = K_0 + a q +- b |q|, gives each root the centred slope a at any step, though
+# neither has a derivative there; the one-sided slopes a +- b reveal it. A uniaxial
+# plate on its axis splits quadratically, smoothly.
+
+
+def _on_axis(axis: np.ndarray, off: float = 0.0) -> CrystalOrientation:
+    """The orientation with the principal-frame direction `axis` along the plate
+    normal, turned by `off` rad about a perpendicular, so the normal lies `off`
+    from it."""
+    axis = np.asarray(axis, float) / np.linalg.norm(axis)
+    helper = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.eye(3)[1]
+    first = np.cross(helper, axis)
+    first /= np.linalg.norm(first)
+    turned = math.cos(off) * axis + math.sin(off) * np.cross(axis, first)
+    # Rows: the plate axes in the principal frame, so R maps `turned` to z.
+    return CrystalOrientation(np.stack([first, np.cross(turned, first), turned]))
+
+
+BIAXIAL = biaxial_medium(1.5, 1.6, 1.7)
+
+
+def _biaxial_axis() -> np.ndarray:
+    return optic_axes(BIAXIAL.principal_permittivity(np.asarray(OMEGA)))[0]
+
+
+@pytest.mark.parametrize(
+    ("reference", "displacement"),
+    [("slow", "origin"), ("fast", "window"), (5e-12, "origin"), (5e-12, "recentre")],
+)
+def test_a_branch_reference_at_a_conical_point_is_refused(reference, displacement):
+    space = FreeGrid(200e-6, 16, 200e-6, 16)
+    plate = LinearPlate(
+        BIAXIAL,
+        1e-3,
+        AIR,
+        "reflectionless",
+        orientation=_on_axis(_biaxial_axis()),
+        reference=reference,
+        displacement=displacement,
+    )
+    with pytest.raises(CouplingError, match="branch degeneracy"):
+        transport(_wide_plane(space), [plate])
+
+
+def test_a_stated_delay_in_the_window_is_admitted_at_a_conical_point():
+    # No branch is named: the Jones transfer applies as it is. The constant indices
+    # put both roots at 1.6 omega / c on the axis, a delay 1.6 d / c. The window
+    # holds the internal conical refraction's ring, about 0.125 d / 2 in radius.
+    space = FreeGrid(400e-6, 32, 400e-6, 32)
+    plate = LinearPlate(
+        BIAXIAL,
+        1e-3,
+        AIR,
+        "reflectionless",
+        orientation=_on_axis(_biaxial_axis()),
+        reference=1.6e-3 / C,
+        displacement="window",
+    )
+    _, report = transport(_wide_plane(space), [plate])
+    diag = report.elements[0].diagnostics
+    # The cone's half-angle sets the kink: measured 0.125 rad against 1e-3.
+    assert diag["branch_kink_shift"] > 0.1
+
+
+@pytest.mark.parametrize("off", [1e-3, 1e-2])
+def test_a_plate_just_off_a_conical_point_is_admitted(off):
+    # 1 mrad off the axis the branches are already smooth on the step's scale: the
+    # one-sided slopes differ by h b / off (measured 4.0e-4 rad), under 1e-3.
+    space = FreeGrid(200e-6, 16, 200e-6, 16)
+    plate = LinearPlate(
+        BIAXIAL,
+        1e-3,
+        AIR,
+        "reflectionless",
+        orientation=_on_axis(_biaxial_axis(), off),
+        displacement="window",
+    )
+    # x-polarised: whatever its share on each branch, the internal conical
+    # refraction (a ring of radius about 0.125 d / 2) stays inside the window.
+    _, report = transport(_wide_plane(space, polarisation=(1.0, 0.0)), [plate])
+    diag = report.elements[0].diagnostics
+    assert diag["branch_kink_shift"] < 1e-3
+    assert diag["branch_kink_delay"] < 1e-3
+
+
+def test_a_uniaxial_plate_on_its_axis_is_admitted_with_no_displacement():
+    # A c-cut plate on its optic axis: the branches split quadratically in kappa, so
+    # each is smooth and has zero displacement; the one-sided slopes differ by the
+    # step's truncation, h d / n (measured 7.1e-6 d).
+    space = FreeGrid(200e-6, 16, 200e-6, 16)
+    medium = uniaxial_medium(1.6, 1.5)
+    plate = LinearPlate(
+        medium, 1e-3, AIR, "reflectionless", orientation=_on_axis(np.eye(3)[2])
+    )
+    _, report = transport(_wide_plane(space, polarisation=(1.0, 0.0)), [plate])
+    diag = report.elements[0].diagnostics
+    assert diag["branch_kink_shift"] < 1e-4
+    for name in ("slow", "fast"):
+        for axis in "xy":
+            # The centred difference of a symmetric phase: rounding of K d (1e4
+            # rad, 1e-12) over the step h k, below 1e-15 m.
+            assert abs(diag[f"displacement_{name}_{axis}"]) < 1e-12
