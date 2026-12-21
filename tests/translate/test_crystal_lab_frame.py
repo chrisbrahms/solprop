@@ -24,6 +24,7 @@ from crystal_route_cases import THRESHOLDS
 from solprop.constants import C
 from solprop.coupling import (
     FieldPlane,
+    FreeSpace,
     LinearPlate,
     PlaneGeometry,
     PlaneReference,
@@ -220,15 +221,45 @@ def test_plane_members_on_other_planes_are_refused():
     ahead = _signal(PlaneGeometry(0.0, origin=(0.0, 0.0, 1e-6)))
     with pytest.raises(TranslationError, match="along the normal"):
         _realise(_plane(_signal()) + _plane(ahead))
-    # Below the tolerance (1e-9 m) the planes are one.
+    # Below the tolerance (1e-9 m) the planes are one, and the mismatch is reported.
     near = _signal(PlaneGeometry(0.0, origin=(0.0, 0.0, 1e-10)))
-    _realise(_plane(_signal()) + _plane(near))
+    launched = _realise(_plane(_signal()) + _plane(near))
+    assert launched.axial_mismatch == pytest.approx(1e-10, rel=1e-6)
+    assert _realise(_plane(_signal()) + PUMP).axial_mismatch == 0.0
 
 
 def test_a_translation_into_the_window_edge_is_refused():
     far = _signal(PlaneGeometry(0.0, held=(1.0e-3, 0.0)))
     with pytest.raises(TranslationError, match="outer band"):
         _realise(_plane(far))
+
+
+@pytest.mark.parametrize("held", [2.4e-3, 5.0e-3])
+def test_a_translation_that_wraps_the_window_is_refused(held):
+    # The line's period is 2.4 mm: a held shift of one period (or 5.0 mm, two periods
+    # and 0.2 mm) would wrap the beam back inside, where the edge share sees nothing.
+    with pytest.raises(TranslationError, match="would wrap it back in"):
+        _realise(_plane(_signal(PlaneGeometry(0.0, held=(held, 0.0)))))
+
+
+def test_plane_members_a_whole_number_of_windows_apart_are_refused():
+    # Path origins 4.8 mm apart (two periods) would land the members on each other.
+    far = _signal(PlaneGeometry(0.0, origin=(4.8e-3, 0.0, 0.0)))
+    with pytest.raises(TranslationError, match="would wrap it back in"):
+        _realise(_plane(_signal()) + _plane(far))
+
+
+def test_a_delay_that_wraps_the_time_window_is_refused():
+    # A free-space bypass of the tilted plate reaches the common output plane 1.9 ps
+    # before the plate's output; re-referenced to the plate's time origin on a 1 ps
+    # window (1.48 ps period) it would wrap to about -0.43 ps, inside the window.
+    bypass = transport(_signal(), [FreeSpace(D * math.cos(ALPHA), AIR)])[0]
+    plate = _through("window")
+    assert bypass.reference.minus(plate.reference).delay == pytest.approx(
+        -1.9e-12, rel=0.01
+    )
+    with pytest.raises(TranslationError, match=r"arrives at -1\.9"):
+        _realise(_plane(plate) + _plane(bypass))
 
 
 def test_uncalibrated_plane_members_are_not_combined():

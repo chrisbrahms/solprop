@@ -127,7 +127,13 @@ from jaxtyping import Bool, Complex, Float, Int
 
 from solprop import fourier
 from solprop.constants import EPS0, C
-from solprop.coupling.elements import SpatialState, _edge_share
+from solprop.coupling.elements import (
+    SpatialState,
+    _centroid,
+    _edge_nodes,
+    _edge_share,
+    _nodes,
+)
 from solprop.coupling.plane import (
     FieldPlane,
     PlaneBasis,
@@ -185,11 +191,13 @@ _AXIS_TOLERANCE: Final = 1e-12
 _AXIAL_TOLERANCE: Final = 1e-9
 """The largest distance along the normal between two plane members' path origins, m.
 
-Far below anything a beam's diffraction resolves (a free-space step of 1 nm moves the
-phase of a column by at most ``k dz``, about 8e-3 rad at 800 nm, and its diffraction
-by ``q^2 dz / 2k``, far less), and far above the rounding of laboratory coordinates
-of order a metre (about 1e-16 m): two members on the same plane pass, a member a
-free-space gap away is refused.
+A mismatch ``dz`` below it is launched as if zero, which drops a vacuum step of
+``dz`` between the members: a delay ``dz / c`` (3.3e-18 s at the tolerance, far below
+any time step) that shows as a piston phase ``k dz`` in their relative carrier phase,
+about 8e-3 rad at 800 nm and 3e-2 rad at 200 nm, and a diffraction ``q^2 dz / 2k``
+far smaller. The mismatch is reported (`LaunchState.axial_mismatch`). The tolerance
+is far above the rounding of laboratory coordinates of order a metre (about 1e-16
+m): two members on the same plane pass, a member a free-space gap away is refused.
 """
 
 _EDGE_TOLERANCE: Final = 1e-4
@@ -261,6 +269,12 @@ class LaunchState(NamedTuple):
         run held, which fills columns beyond the product box as every run does: it
         is cut at the mask alone, and the seam's box check is lifted for the run
         (SEP 62 section 4.8). Every other member is still cut at the box.
+    axial_mismatch : float
+        The largest distance along the normal, m, between a plane member's path
+        origin and the first plane member's, admitted below the tolerance of
+        1e-9 m and launched as if zero: an unrecorded piston phase ``k dz``
+        between the members (about 8e-3 rad at 800 nm at the tolerance). Zero
+        with fewer than two plane members.
     """
 
     state: Complex[np.ndarray, "n_modes 2 n_omega"]
@@ -270,6 +284,7 @@ class LaunchState(NamedTuple):
     external: tuple[ExternalAccount, ...] = ()
     origin: PlaneReference | None = None
     handed_over: bool = False
+    axial_mismatch: float = 0.0
 
 
 def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
@@ -354,7 +369,10 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
         aligned beam reaches the window's edge at the launch plane; if a member puts
         more than the budget in force of its in-band norm off the mask or outside
         the box, naming the share and the budget; if `launch_budget` is not finite
-        and in ``[0, 1)``; or if a member puts no light on the mask in the box, or
+        and in ``[0, 1)``; if a plane member's translation to its laboratory
+        position, or its delay from the run's time origin, would wrap it round the
+        periodic window or carry it into the window's outer band or the time
+        window's collar; or if a member puts no light on the mask in the box, or
         too little to scale to its request in floating point (a
         :class:`~solprop.pulses.SpatialPulse` with nothing in the active band is
         refused before that, as a `PulseError`).
@@ -430,7 +448,7 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
     removed, condition = 0.0, 1.0
     accounts: list[ExternalAccount] = []
     origin: PlaneReference | None = None
-    run_axis = _plane_axis(launch)
+    run_axis, mismatch = _plane_axis(launch)
     bins = np.arange(grid.n_omega)
     for member in launch.members:
         if member.plane is not None:
@@ -524,6 +542,7 @@ def crystal_launch_state(  # noqa: PLR0915 - prototype: one more member kind
             tuple(accounts),
             origin,
             handed_over=origin is not None,
+            axial_mismatch=mismatch,
         ),
         tables,
     )
@@ -615,9 +634,11 @@ def _from_plane(
     """Realise a member launched from a field plane: used as given, never rescaled.
 
     The plane's samples are re-referenced to `origin` (the identity for the first
-    plane member), moved to their laboratory position on the run's transverse axis
-    `axis` (:func:`_lateral`: exact in the periodic DFT representation; refused when
-    the move carries the field into the window's outer band), read as equal-flux
+    plane member; refused when the delay would wrap the member round the time
+    window, :func:`_refuse_delay`), moved to their laboratory position on the run's
+    transverse axis `axis` (:func:`_lateral`: exact in the periodic DFT
+    representation; refused when the move would wrap the field round the window or
+    carries it into the window's outer band), read as equal-flux
     s/p in the plane's medium, zeroed where the
     crystal's mask or the medium cannot carry them (the share judged against the
     budget, as for every member), and carried through the face. The product box does
@@ -628,7 +649,9 @@ def _from_plane(
     plane = launched.plane
     outside = cast("SpatialMedium", plane.medium)
     omega = np.asarray(grid.omega, dtype=np.float64)
-    shift = plane.reference.minus(origin).factor(omega)
+    relative = plane.reference.minus(origin)
+    _refuse_delay(np.asarray(plane.samples), relative.delay, grid)
+    shift = relative.factor(omega)
     field = fourier.spectrum_to_internal(
         np.asarray(plane.samples) * shift[None, None, :], kind=grid.kind
     )
@@ -654,8 +677,12 @@ def _from_plane(
     return amplitudes, share, account
 
 
-def _plane_axis(launch: CrystalLaunch) -> PlaneGeometry | None:
-    """Return the run's transverse axis: the first plane member's path, or None.
+def _plane_axis(launch: CrystalLaunch) -> tuple[PlaneGeometry | None, float]:
+    """Return the run's transverse axis and the members' largest axial mismatch.
+
+    The axis is the first plane member's path, or None without a plane member; the
+    mismatch, m, is the largest distance along the normal of a later plane member's
+    path origin from the first's, admitted below :data:`_AXIAL_TOLERANCE`.
 
     The run's window is centred on the first plane member's path axis (its path
     origin, normal and axes); every plane member is placed on it at its laboratory
@@ -669,8 +696,9 @@ def _plane_axis(launch: CrystalLaunch) -> PlaneGeometry | None:
     """
     planes = [member.plane.plane for member in launch.members if member.plane]
     if not planes:
-        return None
+        return None, 0.0
     axis = planes[0].geometry
+    mismatch = 0.0
     for plane in planes[1:]:
         geometry = plane.geometry
         if not (
@@ -696,6 +724,7 @@ def _plane_axis(launch: CrystalLaunch) -> PlaneGeometry | None:
                 "other's"
             )
             raise TranslationError(msg)
+        mismatch = max(mismatch, abs(axial))
     if len(planes) > 1:
         loose = [
             plane.reference.calibrated
@@ -709,7 +738,7 @@ def _plane_axis(launch: CrystalLaunch) -> PlaneGeometry | None:
                 "unknown; calibrate the references or launch one plane"
             )
             raise TranslationError(msg)
-    return axis
+    return axis, mismatch
 
 
 def _lateral(
@@ -742,14 +771,22 @@ def _translated(
     ``k^(s) = -kappa`` of the conjugate (kernel) convention, ``exp(-i k^(s) .
     move)``, as :class:`~solprop.coupling.Alignment` applies it.
 
-    - Raises: TranslationError if the move raises the field's share in the
+    The translation is periodic, so a move by about a whole window would wrap the
+    beam back inside it unseen by the edge share; the unwrapped position, the field's
+    centroid in the window plus the move, is therefore checked first, on each axis,
+    against the window less its outer band.
+
+    - Raises: TranslationError if the unwrapped centroid lies outside the window less
+      its outer band on either axis, or the move raises the field's share in the
       window's outer band above :data:`_EDGE_TOLERANCE`.
     """
     if move == (0.0, 0.0):
         return field
     free = cast("FreeGrid", space)  # _refuse_plane keeps the plane wave out
     medium = cast("SpatialMedium", plane.medium)
-    before = _edge_share(SpatialState(grid, free, field, medium))
+    state = SpatialState(grid, free, field, medium)
+    _refuse_unwrapped(state, move)
+    before = _edge_share(state)
     factor = np.exp(
         -1j
         * (
@@ -768,6 +805,84 @@ def _translated(
         )
         raise TranslationError(msg)
     return moved
+
+
+def _refuse_unwrapped(state: SpatialState, move: tuple[float, float]) -> None:
+    """Refuse a move whose unwrapped centroid leaves the window less its outer band.
+
+    The limit on each axis is the largest coordinate of a node outside the outer
+    band (:func:`~solprop.coupling.elements._edge_nodes`); a line's y is zero.
+    """
+    centre = _centroid(state)
+    x, y = _nodes(state.space)
+    inner = ~_edge_nodes(state.space)
+    for name, at, step, nodes in (
+        ("x", centre[0], move[0], x),
+        ("y", centre[1], move[1], y),
+    ):
+        limit = float(np.max(np.abs(nodes[inner])))
+        if abs(at + step) > limit:
+            msg = (
+                f"a plane member placed at its laboratory position ({move[0]:.3e}, "
+                f"{move[1]:.3e}) m from the run's axis puts its centroid at "
+                f"{name} = {at + step:.3e} m, outside the window less its outer band "
+                f"(|{name}| <= {limit:.3e} m); the periodic translation would wrap it "
+                "back in: widen the window or recentre the plane (Recentre) before "
+                "launching it"
+            )
+            raise TranslationError(msg)
+
+
+def _refuse_delay(
+    field: Complex[np.ndarray, "n_modes 2 n_omega"],
+    delay: float,
+    grid: TimeGrid,
+) -> None:
+    """Refuse a re-referencing delay that carries a plane member off the time window.
+
+    The re-referencing factor ``exp(i omega delay)`` (optics convention) moves the
+    content later by `delay`, periodically in the time window. Refused when the
+    unwrapped arrival, the member's power centroid in time plus `delay`, lies
+    outside the window less its temporal collar, or when the delay raises the
+    member's power share in the collar above :data:`_EDGE_TOLERANCE` (and above its
+    share there before).
+
+    - ``field``: Optics-convention samples before the re-referencing.
+    - ``delay``: The member's delay from the run's time origin, s.
+    """
+    if delay == 0.0:
+        return
+    t = np.asarray(grid.t, dtype=np.float64)
+    collar = grid.t_collar
+    outer = (t < collar.one_low) | (t > collar.one_high)
+    omega = np.asarray(grid.omega, dtype=np.float64)
+
+    def power(samples: np.ndarray) -> np.ndarray:
+        internal = fourier.spectrum_to_internal(samples, kind=grid.kind)
+        return np.sum(
+            np.abs(fourier.inverse(internal, kind=grid.kind)) ** 2, axis=(0, 1)
+        )
+
+    before = power(field)
+    total = float(np.sum(before))
+    if total == 0.0:
+        return
+    arrival = float(before @ t) / total + delay
+    after = power(field * np.exp(1j * omega * delay)[None, None, :])
+    share = float(np.sum(after[outer])) / total
+    if collar.one_low <= arrival <= collar.one_high and share <= max(
+        _EDGE_TOLERANCE, float(np.sum(before[outer])) / total
+    ):
+        return
+    msg = (
+        f"a plane member re-referenced to the run's time origin is delayed by "
+        f"{delay:.3e} s and arrives at {arrival:.3e} s, with {share:.3e} of its "
+        f"power in the time window's collar; the time window less its collar spans "
+        f"[{collar.one_low:.3e}, {collar.one_high:.3e}] s and the periodic delay "
+        "would wrap it: widen the time window, or launch the members from planes "
+        "whose references are closer"
+    )
+    raise TranslationError(msg)
 
 
 def _scalar_reading(

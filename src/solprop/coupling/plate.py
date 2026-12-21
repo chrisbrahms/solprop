@@ -41,9 +41,11 @@ phase ``exp(+i kappa . Delta)``, and adds it to the state's held shift (reported
 ``held_shift_x``/``_y``, m, the plane's own axes): the beam stays where it is, only
 its storage changes, and the plane's path origin is the same in both modes.
 ``"recentre"`` removes the same shift and holds it nowhere: an ideal realignment
-that puts the reference branch back on the input axis (reported as
+that puts the reference branch back on the input beam's axis (reported as
 ``recentred_x``/``_y``, the move being minus these). The other branch's walk-off
 relative to the reference, and the lateral colour, stay in the field in every mode.
+Under a stated group delay (``reference=<float>``), which names no branch, the slow
+branch's shift is the one held or removed.
 
 **The window.** Like any propagation the plate moves content laterally in the
 window. The prototype has no ray (Nyquist) test like
@@ -148,7 +150,8 @@ class LinearPlate:
     displacement : {"window", "origin", "recentre"}
         Where the reference branch's lateral displacement at the carrier is held
         (Q3): in the field, in the plane's held shift, or nowhere (an ideal
-        realignment onto the input axis).
+        realignment onto the input beam's axis). Under a stated group delay the
+        slow branch's displacement is the one held or removed.
     warning_level : float
         The estimated rms relative field error above which a radial plane warns.
     azimuths : int
@@ -302,6 +305,9 @@ class LinearPlate:
             self.reference, bool
         ):
             tau, phi = float(self.reference), 0.0
+            # A stated group delay names no branch for the displacement: the slow
+            # branch's shift is the one held or removed (the only branch of an
+            # isotropic plate, where both coincide).
             branch = 0
         else:
             tau = float(np.asarray(central["delays"])[branch])

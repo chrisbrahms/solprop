@@ -1546,6 +1546,7 @@ def test_launch_returns_the_tables_it_built(kind, monkeypatch):
         "external",
         "origin",
         "handed_over",
+        "axial_mismatch",
     )
     assert not any(isinstance(value, BranchTables) for value in realised)
 
