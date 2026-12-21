@@ -566,7 +566,12 @@ def _check_common(plane: FieldPlane, port: InputPort) -> None:
         msg = "the plane's temporal lattice is not the port's: regrid it first"
         raise CouplingError(msg)
     if not plane.geometry.on_path_of(port.geometry):
-        msg = "the plane and the entrance are oriented differently"
+        msg = (
+            "the plane and the entrance are oriented differently: their path "
+            f"origins {plane.geometry.origin} and {port.geometry.origin}, normals or "
+            "axes differ. A plane transported to the port is declared in its "
+            "coordinates with transport(..., geometry=port.geometry)"
+        )
         raise CouplingError(msg)
     outside = occupied_outside(plane.samples, port.grid)
     floor = (plane.grid.n_omega * float(np.finfo(float).eps)) ** 2

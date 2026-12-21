@@ -525,9 +525,7 @@ def test_v13_a_crystal_exit_focused_into_a_capillary():
     rayleigh = math.pi * waist**2 * n_gas / 800e-9
     focal = rayleigh / math.sqrt((waist / (0.5 * core)) ** 2 - 1)
     gap = focal / (1 + (focal / rayleigh) ** 2)
-    focused, _ = transport(
-        plane, [ThinLens(focal, model_error=0.05), FreeSpace(gap, ARGON)]
-    )
+    lens = [ThinLens(focal, model_error=0.05), FreeSpace(gap, ARGON)]
     receiver = Simulation.from_capillary(
         core,
         1e-3,
@@ -546,17 +544,21 @@ def test_v13_a_crystal_exit_focused_into_a_capillary():
         backend="numpy_ref",
     )
     port = receiver.input_port()
-    moved, _ = regrid(focused, port.grid, truncate=True, crop_band=True)
     model = CouplingModel("scalar_paraxial", model_error=0.05)
     # The exit plane's path origin is the run's axis advanced by the crystal, and
     # the lens and the gap advance it again; the port sits at the capillary's own
-    # origin. The two are one plane only once the caller says so.
-    assert moved.geometry.origin == pytest.approx((0.0, 0.0, crystal + gap), rel=1e-12)
-    with pytest.raises(CouplingError, match="oriented differently"):
-        couple(moved, port, model=model)
-    at_port = dataclasses.replace(
-        moved, geometry=dataclasses.replace(moved.geometry, origin=port.geometry.origin)
-    )
+    # origin. Moved along its path, the plane is not the port's.
+    along, _ = transport(plane, lens)
+    assert along.geometry.origin == pytest.approx((0.0, 0.0, crystal + gap), rel=1e-12)
+    with pytest.raises(CouplingError, match=r"geometry=port\.geometry"):
+        couple(
+            regrid(along, port.grid, truncate=True, crop_band=True)[0],
+            port,
+            model=model,
+        )
+    # Declared in the port's coordinates, it is.
+    focused, _ = transport(plane, lens, geometry=port.geometry)
+    at_port, _ = regrid(focused, port.grid, truncate=True, crop_band=True)
     report = couple(at_port, port, model=model).report
     incident = np.asarray(report.incident)
     omega = np.asarray(port.grid.omega)
