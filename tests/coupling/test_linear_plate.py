@@ -252,7 +252,17 @@ def test_tilted_plate_displacement(alpha):
     ray_x, ray_z = _ray_trace(alpha, n, d)
     assert ray_x == pytest.approx(expected, rel=1e-13)
     window, report = transport(
-        plane, [LinearPlate(glass, d, AIR, "reflectionless", tilt=("y", alpha))]
+        plane,
+        [
+            LinearPlate(
+                glass,
+                d,
+                AIR,
+                "reflectionless",
+                tilt=("y", alpha),
+                displacement="window",
+            )
+        ],
     )
     diag = report.elements[0].diagnostics
     assert diag["displacement_slow_x"] == pytest.approx(expected, rel=1e-8)
@@ -628,7 +638,9 @@ def test_radial_approximation_against_the_cartesian_plate(name, d, waist, cut, p
     span = (780e-9, 820e-9)
     cart = FreeGrid(5 * waist, 64, 5 * waist, 64)
     radial = RadialGrid(5 * waist, 96)
-    plate = LinearPlate(medium, d, AIR, "reflectionless", orientation=orientation)
+    plate = LinearPlate(
+        medium, d, AIR, "reflectionless", orientation=orientation, displacement="window"
+    )
     plane_c = _plane(cart, waist=waist, fwhm=60e-15, span=span)
     plane_r = _plane(radial, waist=waist, fwhm=60e-15, span=span)
     exact, _ = transport(plane_c, [plate])

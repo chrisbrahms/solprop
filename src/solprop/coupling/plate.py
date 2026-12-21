@@ -156,7 +156,8 @@ class LinearPlate:
         Where the reference branch's lateral displacement at the carrier is held
         (Q3): in the field, in the plane's held shift, or nowhere (an ideal
         realignment onto the input beam's axis). Under a stated group delay the
-        slow branch's displacement is the one held or removed.
+        slow branch's displacement is the one held or removed. Default
+        ``"origin"``, which keeps the beam centred in its window.
     warning_level : float
         The estimated rms relative field error above which a radial plane warns.
     azimuths : int
@@ -180,7 +181,7 @@ class LinearPlate:
     orientation: CrystalOrientation | None = None
     tilt: Tilt | None = None
     reference: Literal["slow", "fast"] | float = "slow"
-    displacement: Literal["window", "origin", "recentre"] = "window"
+    displacement: Literal["window", "origin", "recentre"] = "origin"
     warning_level: float = 1e-3
     azimuths: int = 16
     separation_margin: float = 1e-3
