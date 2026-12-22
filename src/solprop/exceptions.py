@@ -72,6 +72,7 @@ __all__ = [
     "TDSEUnqualifiedModelWarning",
     "ToolsError",
     "TranslationError",
+    "WindowDelayWarning",
 ]
 
 
@@ -566,6 +567,17 @@ class ApertureEdgeWarning(SolpropWarning):
     Amplitude-weighted ``tanh`` with ``2 <= r/w < 4`` (SEP 23, open question 10): the
     profile slopes at its centre, so a bright beam there is collected with a lattice
     error near ``1e-5``, where ``rcos`` is flat inside ``r - w``.
+    """
+
+
+class WindowDelayWarning(SolpropWarning):
+    """An element delays part of the spectrum by more than half the time window.
+
+    Issued by :class:`~solprop.coupling.LinearPlate`, for more than 1e-6 of the energy,
+    with the share and the strongest wavelength delayed so far. The time window is
+    periodic, so light delayed past its end comes back in at its start, at a wrong time.
+    A pulse at the window's centre leaves it after half its length; one placed off the
+    centre can move further and stay inside, or less and leave (SEP 62 section 4.7).
     """
 
 

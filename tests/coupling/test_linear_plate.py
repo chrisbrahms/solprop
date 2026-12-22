@@ -33,7 +33,7 @@ from solprop.coupling import (
 from solprop.crystal import CrystalMedium, CrystalOrientation
 from solprop.crystal.gauge import optic_axes
 from solprop.crystal.plate import plate_transfer, tilt_rotation
-from solprop.exceptions import CouplingError, CrystalError
+from solprop.exceptions import CouplingError, CrystalError, WindowDelayWarning
 from solprop.fourier import spectrum_to_internal
 from solprop.grid import EnvelopeGrid, FreeGrid, RadialGrid
 from solprop.physdata import SellmeierGlass, magnesium_fluoride
@@ -732,8 +732,10 @@ def test_fresnel_plate_reports_its_loss():
 # ------------------------------------------------------------------- the wrap test
 #
 # The time and space windows are periodic: a branch moved by one period wraps onto
-# itself, where the output's edge share sees nothing. The plate checks each branch's
-# carrier delay and the displacement it leaves in the field, unwrapped, on the input.
+# itself, where the output's edge share sees nothing. The plate warns when more than
+# 1e-6 of the energy is delayed by over half the time window, and refuses when the
+# displacement it leaves in the field carries the input, unwrapped, out of the space
+# window.
 
 PERIOD = _plane(FreeGrid(200e-6, 16, 200e-6, 16)).grid
 """The default plane's envelope grid: a period of 0.51 ps, a window of +-0.2 ps."""
@@ -767,7 +769,7 @@ def _calcite_period_thickness() -> float:
     return C * _period() / split
 
 
-def test_a_one_period_differential_delay_is_refused():
+def test_a_one_period_differential_delay_warns():
     # Calcite, the axis in the face along x, the input at 45 deg: both branches
     # carry half the energy. The fast (e, x) branch is one period ahead of the slow
     # (o, y) reference, so it wraps onto itself; the output's edge share is zero.
@@ -776,12 +778,12 @@ def test_a_one_period_differential_delay_is_refused():
     plate = LinearPlate(
         CRYSTALS["calcite"], d, AIR, "reflectionless", orientation=_in_face(0.0)
     )
-    with pytest.raises(CouplingError, match=r"delays 5\.0\d*e-01 of the input"):
+    with pytest.warns(WindowDelayWarning, match="the fast branch"):
         transport(_wide_plane(space), [plate])
     # Linear along x: the e branch alone moves with the removed delay (fast as the
-    # reference) and is admitted.
+    # reference), and nothing warns (warnings are errors here).
     alone = dataclasses.replace(plate, reference="fast")
-    with pytest.raises(CouplingError, match="delays"):
+    with pytest.warns(WindowDelayWarning, match="the slow branch"):
         transport(_wide_plane(space), [alone])
     transport(_wide_plane(space, polarisation=(1.0, 0.0)), [alone])
     # In a window three periods long the two branches separate by the closed form.
@@ -791,7 +793,7 @@ def test_a_one_period_differential_delay_is_refused():
     # The centroid is the spectrum-weighted group delay: the third-order dispersion
     # over the 30 fs pulse's band moves it from the carrier's (measured 4.2e-5).
     assert separation == pytest.approx(expected, rel=2e-4)
-    assert report.elements[0].diagnostics["wrap_share_time"] < 1e-4
+    assert report.elements[0].diagnostics["late_share"] == 0.0
 
 
 def _delayed_x(plane: FieldPlane, delay: float) -> FieldPlane:
@@ -801,11 +803,11 @@ def _delayed_x(plane: FieldPlane, delay: float) -> FieldPlane:
     return dataclasses.replace(plane, samples=samples)
 
 
-def test_an_over_correcting_plate_is_admitted():
-    # Section 4.7: the wrap test refuses by where content lands, not by how far it
-    # moves. An x pulse left late by an earlier stage, +130 fs in a window of
+def test_an_over_correcting_plate_is_applied():
+    # Section 4.7: an x pulse left late by an earlier stage, +130 fs in a window of
     # +-200 fs, is moved by calcite's fast (e, x) branch 230 fs ahead of the slow
-    # (o, y) reference, past the y pulse to -100 fs: admitted, at the closed form.
+    # (o, y) reference, past the y pulse to -100 fs. The delay is over half the window,
+    # so the plate warns, but it is applied, and lands at the closed form.
     space = FreeGrid(200e-6, 16, 200e-6, 16)
     split = _group_index(CALCITE_O, OMEGA) - _group_index(CALCITE_E, OMEGA)
     d = C * 230e-15 / split
@@ -814,21 +816,100 @@ def test_an_over_correcting_plate_is_admitted():
     )
     late = _delayed_x(_wide_plane(space), 130e-15)
     assert _time_centroid(late, 0) == pytest.approx(130e-15, rel=1e-9)
-    out, report = transport(late, [plate])
+    with pytest.warns(WindowDelayWarning, match="the fast branch"):
+        out, _ = transport(late, [plate])
     expected = 130e-15 - d * split / C
     # The centroid is the spectrum-weighted group delay (see the one-period case).
     assert _time_centroid(out, 0) - _time_centroid(out, 1) == pytest.approx(
         expected, rel=2e-4
     )
     assert _time_centroid(out, 0) < _time_centroid(out, 1)
-    assert report.elements[0].diagnostics["wrap_share_time"] < 1e-4
-    # The same move from -130 fs lands at -360 fs, outside the window: refused.
-    early = _delayed_x(_wide_plane(space), -130e-15)
-    with pytest.raises(CouplingError, match="delays"):
-        transport(early, [plate])
 
 
-def test_a_stated_delay_a_period_from_the_plate_is_refused():
+def _two_colours(energy: float) -> FieldPlane:
+    """An 800 nm pulse of 1 uJ and a 400 nm one of `energy`, both at t = 0."""
+    grid = EnvelopeGrid.from_limits(0.1, 800e-9, (350e-9, 1100e-9), 400e-15)
+    planes = [
+        FieldPlane.from_pulse(
+            SpatialPulse(GaussianPulse(wavelength=lam, fwhm=30e-15, energy=e), 40e-6),
+            grid,
+            PlaneGeometry(0.0),
+            space=FreeGrid(200e-6, 8, 200e-6, 8),
+            medium=AIR,
+        )
+        for lam, e in ((800e-9, 1e-6), (400e-9, energy))
+    ]
+    return dataclasses.replace(
+        planes[0], samples=np.asarray(planes[0].samples) + planes[1].samples
+    )
+
+
+@pytest.mark.parametrize("energy", [1e-6, 1e-11])
+def test_a_second_colour_delayed_by_a_period_warns(energy):
+    # The 400 nm pulse, as strong as the 800 nm one or 1e-5 of it, moves one period
+    # (508 fs) in BK7 and wraps back onto it; at the carrier nothing moves.
+    plane = _two_colours(energy)
+    period = plane.grid.n_t * plane.grid.dt
+    apart = (_group_index(BK7, 2 * OMEGA) - _group_index(BK7, OMEGA)) / C
+    glass = SpatialMedium(material=BK7)
+    plate = LinearPlate(glass, period / apart, AIR, "reflectionless")
+    with pytest.warns(WindowDelayWarning, match=r"at 400\.\d nm"):
+        transport(plane, [plate])
+    # A fifth of it stays inside, and nothing warns.
+    thin = dataclasses.replace(plate, thickness=0.2 * plate.thickness)
+    _, report = transport(plane, [thin])
+    assert report.elements[0].diagnostics["late_share"] < 1e-12
+
+
+def test_the_delay_is_taken_at_the_beams_own_angle():
+    # A 100 fs beam at 0.2 rad inside a nondispersive n = 1.5 plate, referenced to its
+    # own delay d n / (c cos 0.2), stays at t = 0; the axis's delay is 1 ps less, a
+    # whole 1 ps window. It does not warn (warnings are errors here), nor refuse for
+    # its shift d tan(0.2) = 2.0 mm, inside the window's 3 mm.
+    index, beta, d = 1.5, 0.2, 9.8334e-3
+    space = FreeGrid(3e-3, 6144, 400e-6, 8)
+    grid = EnvelopeGrid.from_limits(0.1, LAMBDA, (770e-9, 830e-9), 1e-12)
+    pulse = GaussianPulse(wavelength=LAMBDA, fwhm=100e-15, energy=1e-6)
+    plane = FieldPlane.from_pulse(
+        SpatialPulse(pulse, 100e-6), grid, PlaneGeometry(0.0), space=space, medium=AIR
+    )
+    # The nearest column to kappa = n k0 sin(0.2), the same for every frequency.
+    step = float(np.asarray(space.k_x)[1])
+    columns = round(index * K0 * math.sin(beta) / step)
+    samples = np.asarray(plane.samples).reshape(8, 6144, -1, grid.n_omega)
+    samples = np.roll(samples, -columns, axis=1).reshape(plane.samples.shape)
+    beam = dataclasses.replace(plane, samples=samples)
+    inside = math.asin(columns * step / (index * K0))
+    plate = LinearPlate(
+        SpatialMedium(material=index + 0j),
+        d,
+        AIR,
+        "reflectionless",
+        reference=d * index / (C * math.cos(inside)),
+    )
+    _, report = transport(beam, [plate])
+    assert report.elements[0].diagnostics["late_share"] < 1e-6
+    with pytest.warns(WindowDelayWarning, match="time window"):
+        transport(beam, [dataclasses.replace(plate, reference=d * index / C)])
+
+
+def test_a_weak_background_does_not_warn():
+    # A flat background of 1e-8 of the spectral peak on every bin: 3 mm of glass
+    # delays its blue end by several windows, but too little energy to warn of.
+    plane = _two_colours(1e-30)
+    samples = np.array(plane.samples)
+    band = np.asarray(plane.grid.active_mask)
+    samples[..., band] += 1e-4 * np.max(np.abs(samples), axis=(1, 2), keepdims=True)
+    plane = dataclasses.replace(plane, samples=samples)
+    # The background fills the window's edge band too: 1.2e-4 of the energy.
+    plate = LinearPlate(
+        SpatialMedium(material=BK7), 3e-3, AIR, "reflectionless", edge_tolerance=1e-3
+    )
+    _, report = transport(plane, [plate])
+    assert 1e-9 < report.elements[0].diagnostics["late_share"] < 1e-6
+
+
+def test_a_stated_delay_a_period_from_the_plate_warns():
     # An isotropic plate whose stated reference delay is one period short of its own:
     # the pulse moves one period later and wraps onto itself.
     space = FreeGrid(200e-6, 16, 200e-6, 16)
@@ -836,8 +917,9 @@ def test_a_stated_delay_a_period_from_the_plate_is_refused():
     d = 1e-3
     tau = d * _group_index(BK7, OMEGA) / C
     plate = LinearPlate(glass, d, AIR, "reflectionless", reference=tau - _period())
-    with pytest.raises(CouplingError, match=r"delays 1\.000e\+00 of the"):
+    with pytest.warns(WindowDelayWarning, match="time window"):
         transport(_wide_plane(space, polarisation=(1.0, 0.0)), [plate])
+    # Twice the pulse's move and more, so nothing warns.
     wide = _wide_plane(space, trange=3 * _period(), polarisation=(1.0, 0.0))
     out, _ = transport(wide, [plate])
     moved = _time_centroid(out, 0) - _time_centroid(wide, 0)

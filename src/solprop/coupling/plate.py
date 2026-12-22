@@ -64,7 +64,7 @@ window. The prototype has no ray (Nyquist) test like
 outer band as ``edge_share`` and refuses a share above ``edge_tolerance``. The
 periodic window wraps content moved by a whole period unseen by that share, so each
 branch's carrier delay and the displacement it leaves in the field are checked first,
-unwrapped, on the input (``wrap_share_time``, ``wrap_share_space``).
+unwrapped, on the input (``late_share``, ``wrap_share_space``).
 """
 
 import math
@@ -74,7 +74,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from jaxtyping import Float
+from jaxtyping import Complex, Float
 
 from solprop import fourier
 from solprop._process import parallel_rows
@@ -83,7 +83,6 @@ from solprop.coupling.elements import (
     ElementResult,
     SpatialState,
     _band,
-    _delay_crossing,
     _edge_share,
     _Extras,
     _flux,
@@ -103,7 +102,7 @@ from solprop.crystal.plate import (
     plate_transfer,
     tilt_rotation,
 )
-from solprop.exceptions import CouplingError, SolpropWarning
+from solprop.exceptions import CouplingError, SolpropWarning, WindowDelayWarning
 from solprop.grid import FreeGrid, LineGrid, RadialGrid
 from solprop.spatial import SpatialMedium
 
@@ -127,6 +126,13 @@ _RANGE_FLOOR = 1e-12
 
 The plate has no index there, and a broad grid's spectrum holds tiny nonzero content on
 such bins; content above it is refused by the medium, by name.
+"""
+_LATE_SHARE = 1e-6
+"""The share of the energy delayed by over half the time window that draws a warning.
+
+An energy and not a delay: in a spectrum's empty wings even a thin plate's delay exceeds
+the window, and a numerical background of 1e-8 of the peak, over the whole band, puts a
+few 1e-7 of the energy there.
 """
 _KINK = 1e-3
 """The largest disagreement of a branch's one-sided slopes at the central column.
@@ -156,6 +162,23 @@ def _axis(axis: Literal["x", "y"] | tuple[float, float]) -> tuple[float, float]:
     if axis == "y":
         return (0.0, 1.0)
     return (float(axis[0]), float(axis[1]))
+
+
+def _mean_kappa(
+    space: RadialGrid | FreeGrid, energy: Float[np.ndarray, "n_modes n_omega"]
+) -> tuple[Float[np.ndarray, " n_omega"], Float[np.ndarray, " n_omega"]]:
+    """Return the energy-weighted mean physical ``kappa`` per bin, rad/m.
+
+    Zero on a radial grid and on an empty bin.
+    """
+    if isinstance(space, RadialGrid):
+        return np.zeros(energy.shape[1]), np.zeros(energy.shape[1])
+    total = np.sum(energy, axis=0)
+    safe = np.where(total > 0.0, total, 1.0)
+    return (
+        (0.0 - np.tile(space.k_x, space.n_y)) @ energy / safe,
+        (0.0 - np.repeat(space.k_y, space.n_x)) @ energy / safe,
+    )
 
 
 def _sample_weights(state: SpatialState) -> Float[np.ndarray, "n_modes n_omega"]:
@@ -375,9 +398,14 @@ class LinearPlate:
         return band & ~beyond, float(np.sum(energy[:, beyond]))
 
     def _central(
-        self, omega0: float, rotation: np.ndarray
+        self,
+        omega0: float,
+        rotation: np.ndarray,
+        kappa: tuple[float, float] = (0.0, 0.0),
     ) -> dict[str, float | np.ndarray]:
         """Return the central column's phases, delays and displacements at the carrier.
+
+        Or those of the column at `kappa`, rad/m.
 
         Central differences of the applied phase ``K_zj d - kappa . n_hat_perp d`` (the
         window-coordinate transfer) in frequency and in ``kappa``. At ``kappa = 0`` the
@@ -388,8 +416,8 @@ class LinearPlate:
         n_a = float(np.real(self.outside.index(np.array([omega0])))[0])
         k = n_a * omega0 / C
         omegas = omega0 * np.array([1.0 - h, 1.0, 1.0 + h, 1.0, 1.0, 1.0, 1.0])
-        kx = k * np.array([0.0, 0.0, 0.0, -h, h, 0.0, 0.0])
-        ky = k * np.array([0.0, 0.0, 0.0, 0.0, 0.0, -h, h])
+        kx = kappa[0] + k * np.array([0.0, 0.0, 0.0, -h, h, 0.0, 0.0])
+        ky = kappa[1] + k * np.array([0.0, 0.0, 0.0, 0.0, 0.0, -h, h])
         n_out = np.real(self.outside.index(omegas))
         transfer = self._transfer(omegas, kx, ky, n_out, self._inside(omegas), rotation)
         if not np.all(transfer.live):
@@ -469,92 +497,139 @@ class LinearPlate:
             float(np.asarray(central["shift_y"])[branch]),
         )
 
-    def _refuse_wrap(
-        self,
-        state: SpatialState,
-        central: dict[str, float | np.ndarray],
-        tau: float,
-        removed: tuple[float, float],
-    ) -> dict[str, float]:
-        """Refuse a plate whose branches would wrap round the time or space window.
-
-        The window is periodic, and the edge share of the output cannot see content
-        moved by a whole period: a differential delay of one temporal period, or a
-        lateral shift of one window left in the field, wraps cleanly. Each branch's
-        motion is therefore checked unwrapped, on the input: its share of the input
-        (the projection on the plate's eigen-axes at the carrier) is delayed by its
-        carrier group delay less the removed `tau`, and moved by its carrier
-        displacement less the `removed` shift (the one held or recentred). The share
-        so carried beyond the time window less its collar, or beyond the window less
-        its edge band, is refused above ``max(edge_tolerance, its share there
-        before)``, as a hand-over's translation and delay are
-        (:func:`~solprop.coupling.elements._delay_crossing`,
-        :func:`~solprop.coupling.elements._spatial_crossing`).
-
-        The estimate takes every frequency and column of a branch at its carrier
-        delay and displacement: approximate for a broadband or strongly dispersive
-        input, whose content spreads about them; the output's edge share, checked
-        after the plate, still catches the spreading. A radial plane holds no
-        displacement (the walk-off is averaged over the azimuth), so it is checked
-        in time only.
-
-        - Returns: the two shares as ``wrap_share_time`` and ``wrap_share_space``.
-        """
-        grid = state.grid
-        space = state.space
+    def _branch_parts(
+        self, state: SpatialState, central: dict[str, float | np.ndarray]
+    ) -> Complex[np.ndarray, "2 n_modes n_omega"]:
+        """Return the input's slow and fast parts, on the carrier's eigen-axes."""
         axes = eigen_axes(np.asarray(central["axes"]))
         spectrum = state.spectrum
         if state.n_pol == 1:
             spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
         # The axes are real, so the projection holds in either temporal convention.
-        parts = np.einsum("cpw,pj->jcw", spectrum, axes)
-        delays = np.asarray(central["delays"]) - tau
-        weights = np.asarray(space.spectral_weights)
-        power = np.stack(
+        return np.einsum("cpw,pj->jcw", spectrum, axes)
+
+    def _late_share(
+        self,
+        state: SpatialState,
+        parts: Complex[np.ndarray, "2 n_modes n_omega"],
+        central: dict[str, float | np.ndarray],
+        tau: float,
+        band: np.ndarray,
+    ) -> float:
+        """Return the energy share delayed by over half the time window, and warn of it.
+
+        The group delay less the removed `tau`, at the bin's mean ``kappa``, of every
+        bin and branch, against half the time window (less its collar): what a pulse at
+        its centre can move and stay inside. A bin's branches are matched to the
+        carrier's by their field direction, since a crystal's slow and fast branches can
+        exchange along the spectrum. Above :data:`_LATE_SHARE` it warns
+        (:class:`~solprop.exceptions.WindowDelayWarning`).
+
+        - ``band``: the bins the plate has an index for (:meth:`_solvable_band`).
+        - Returns: the share of the input's energy, in [0, 1]; zero for no field.
+        """
+        grid = state.grid
+        weights = np.asarray(state.space.spectral_weights)
+        content = np.abs(parts) ** 2 * weights[:, None]
+        energy = np.sum(content, axis=1)
+        energy[:, ~band] = 0.0
+        total = float(np.sum(energy))
+        # The other bins together hold too little to matter.
+        bins = np.flatnonzero(np.max(energy, axis=0) > _RANGE_FLOOR * total)
+        if bins.size == 0:
+            return 0.0
+        h = _STEP
+        omega = np.asarray(grid.omega, dtype=np.float64)[bins]
+        # The steps stay inside the occupied range, which the medium covers.
+        inside = np.clip(
+            omega, np.min(omega) * (1 + 2 * h), np.max(omega) * (1 - 2 * h)
+        )
+        omega = inside if bins.size > 1 else omega
+        steps = np.concatenate([omega * (1 - h), omega * (1 + h)])
+        k_x, k_y = _mean_kappa(state.space, np.sum(content, axis=0))
+        kx, ky = np.tile(k_x[bins], 2), np.tile(k_y[bins], 2)
+        n_a = np.real(self.outside.index(steps))
+        transfer = self._transfer(
+            steps, kx, ky, n_a, self._inside(steps), self._rotation()
+        )
+        phase = transfer.phase.reshape(2, bins.size, 2)
+        delays = (phase[1] - phase[0]) / (2 * h * omega)[:, None] - tau
+        directions = transfer.axes[: bins.size]
+        along = np.abs(directions[..., 0] @ eigen_axes(np.asarray(central["axes"])))
+        swapped = along[:, 0] < along[:, 1]
+        delays[swapped] = delays[swapped][:, ::-1]
+        live = np.all(transfer.live.reshape(2, bins.size), axis=0)
+        window = grid.t_collar.one_high - grid.t_collar.one_low
+        long = live[:, None] & (np.abs(delays) > 0.5 * window)
+        late = np.where(long, energy[:, bins].T, 0.0)
+        share = float(np.sum(late)) / total
+        if share > _LATE_SHARE:
+            at, branch = np.unravel_index(int(np.argmax(late)), late.shape)
+            msg = (
+                f"the plate delays {share:.3e} of the energy by more than half the "
+                f"time window of {window:.3e} s; most strongly the "
+                f"{('slow', 'fast')[int(branch)]} branch at "
+                f"{2 * math.pi * C / float(omega[at]) * 1e9:.4g} nm, by "
+                f"{float(delays[at, branch]):.3e} s from the removed delay. Light "
+                "delayed past the window's end comes back in at its start: enlarge the "
+                "time window, or state the reference delay nearer the middle of the "
+                "occupied delays"
+            )
+            warnings.warn(msg, WindowDelayWarning, stacklevel=5)
+        return share
+
+    def _refuse_wrap(
+        self,
+        state: SpatialState,
+        parts: Complex[np.ndarray, "2 n_modes n_omega"],
+        removed: tuple[float, float],
+    ) -> float:
+        """Refuse a plate that would wrap a branch round the space window.
+
+        The window is periodic, and the edge share of the output cannot see content
+        moved by a whole period. Each branch's node content is therefore moved
+        unwrapped, on the input, by its displacement at the carrier and the input's mean
+        ``kappa``, less the `removed` shift (the one held or recentred); the share so
+        carried beyond the window less its edge band is refused above
+        ``max(edge_tolerance, its share there before)``, as
+        a hand-over's translation is
+        (:func:`~solprop.coupling.elements._spatial_crossing`). A radial plane holds no
+        displacement (the walk-off is averaged over the azimuth).
+
+        - Returns: the share.
+        """
+        space = state.space
+        if not isinstance(space, FreeGrid):
+            return 0.0
+        grid = state.grid
+        index = np.real(_index(state.medium, grid))
+        contents = np.stack(
             [
-                weights @ np.abs(fourier.inverse(part, kind=grid.kind)) ** 2
+                _node_content(space, grid, index, _to_field(space, part[:, None, :]))
                 for part in parts
             ]
         )
-        time_share, time_before = _delay_crossing(power, grid, list(delays))
-        budget = max(self.edge_tolerance, time_before)
-        if time_share > budget:
+        total = np.sum(_sample_weights(state) * np.sum(np.abs(parts) ** 2, 0), 1)
+        k_x, k_y = _mean_kappa(space, total[:, None])
+        at_beam = self._central(
+            float(grid.omega0), self._rotation(), (float(k_x[0]), float(k_y[0]))
+        )
+        shift_x = np.asarray(at_beam["shift_x"]) - removed[0]
+        shift_y = np.asarray(at_beam["shift_y"]) - removed[1]
+        moves = [(float(shift_x[j]), float(shift_y[j])) for j in (0, 1)]
+        share, before = _spatial_crossing(contents, space, moves)
+        budget = max(self.edge_tolerance, before)
+        if share > budget:
             msg = (
-                f"the plate delays {time_share:.3e} of the input beyond the time "
-                f"window less its collar, above {budget:.3e}: the slow and fast "
-                f"branches move by {delays[0]:.3e} s and {delays[1]:.3e} s from the "
-                "removed delay, and the periodic window would wrap them back in; "
-                "enlarge the time window or state the reference delay nearer the "
-                "occupied branches"
+                f"the plate moves {share:.3e} of the input beyond the window "
+                f"less its outer band, above {budget:.3e}: the slow and fast "
+                f"branches are left displaced by ({moves[0][0]:.3e}, "
+                f"{moves[0][1]:.3e}) m and ({moves[1][0]:.3e}, {moves[1][1]:.3e}) "
+                "m in the field, and the periodic window would wrap them back in; "
+                "enlarge the window or hold the shift (displacement='origin')"
             )
             raise CouplingError(msg)
-        space_share = 0.0
-        if isinstance(space, FreeGrid):
-            index = np.real(_index(state.medium, grid))
-            contents = np.stack(
-                [
-                    _node_content(
-                        space, grid, index, _to_field(space, part[:, None, :])
-                    )
-                    for part in parts
-                ]
-            )
-            shift_x = np.asarray(central["shift_x"]) - removed[0]
-            shift_y = np.asarray(central["shift_y"]) - removed[1]
-            moves = [(float(shift_x[j]), float(shift_y[j])) for j in (0, 1)]
-            space_share, space_before = _spatial_crossing(contents, space, moves)
-            budget = max(self.edge_tolerance, space_before)
-            if space_share > budget:
-                msg = (
-                    f"the plate moves {space_share:.3e} of the input beyond the window "
-                    f"less its outer band, above {budget:.3e}: the slow and fast "
-                    f"branches are left displaced by ({moves[0][0]:.3e}, "
-                    f"{moves[0][1]:.3e}) m and ({moves[1][0]:.3e}, {moves[1][1]:.3e}) "
-                    "m in the field, and the periodic window would wrap them back in; "
-                    "enlarge the window or hold the shift (displacement='origin')"
-                )
-                raise CouplingError(msg)
-        return {"wrap_share_time": time_share, "wrap_share_space": space_share}
+        return share
 
     # ----------------------------------------------------------------- apply
 
@@ -579,7 +654,7 @@ class LinearPlate:
             radial plane or about any axis but y on a line plane, its central
             column does not propagate or lies at a branch degeneracy while the
             reference or the displacement is a branch's, a branch would wrap round
-            the time or space window, or the output fills the window's outer band
+            the space window, or the output fills the window's outer band
             beyond `edge_tolerance`.
         """
         self._validate(state)
@@ -599,12 +674,16 @@ class LinearPlate:
             shift_x, shift_y = side_x, side_y
         if self.displacement == "recentre":
             side_x = side_y = 0.0
-        wrap = self._refuse_wrap(state, central, tau, (shift_x, shift_y))
         weights = _sample_weights(state)
         spectrum = state.spectrum
         if state.n_pol == 1:
             spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
         band, unranged = self._solvable_band(spectrum, weights, state)
+        parts = self._branch_parts(state, central)
+        wrap = {
+            "late_share": self._late_share(state, parts, central, tau, band),
+            "wrap_share_space": self._refuse_wrap(state, parts, (shift_x, shift_y)),
+        }
         omega = np.asarray(grid.omega)[band]
         n_a = np.real(self.outside.index(omega))
         affine = np.exp(-1j * (phi + omega * tau))
