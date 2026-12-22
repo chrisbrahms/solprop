@@ -33,7 +33,7 @@ from solprop.coupling import (
 from solprop.crystal import CrystalMedium, CrystalOrientation
 from solprop.crystal.gauge import optic_axes
 from solprop.crystal.plate import plate_transfer, tilt_rotation
-from solprop.exceptions import CouplingError
+from solprop.exceptions import CouplingError, CrystalError
 from solprop.fourier import spectrum_to_internal
 from solprop.grid import EnvelopeGrid, FreeGrid, RadialGrid
 from solprop.physdata import SellmeierGlass, magnesium_fluoride
@@ -984,3 +984,100 @@ def test_a_uniaxial_plate_on_its_axis_is_admitted_with_no_displacement():
             # The centred difference of a symmetric phase: rounding of K d (1e4
             # rad, 1e-12) over the step h k, below 1e-15 m.
             assert abs(diag[f"displacement_{name}_{axis}"]) < 1e-12
+
+
+# ------------------------------------------------- the solve: threads, range, floor
+
+
+def _biaxial_plate(**options) -> LinearPlate:
+    return LinearPlate(
+        biaxial_medium(1.5, 1.6, 1.7),
+        1e-4,
+        AIR,
+        "fresnel",
+        orientation=_axis_orientation(np.array([0.3, 0.2, 1.0])),
+        **options,
+    )
+
+
+@pytest.mark.parametrize("crystal", ["uniaxial", "biaxial", "radial"])
+def test_the_thread_count_does_not_change_the_result(crystal, monkeypatch):
+    # The blocks are the same whatever the budget: bit for bit, energies included.
+    monkeypatch.setattr("solprop._process.PARALLEL_BYTES", 0)
+    monkeypatch.setattr("solprop._process.BLOCK_BYTES", 2**19)
+    space = FreeGrid(200e-6, 16, 200e-6, 16)
+    plate = _biaxial_plate()
+    if crystal != "biaxial":
+        plate = dataclasses.replace(
+            plate, medium=CRYSTALS["MgF2"], orientation=_in_face(0.4)
+        )
+    if crystal == "radial":
+        space = RadialGrid(200e-6, 16)
+    plane = _plane(space, waist=40e-6)
+    results = []
+    for threads in ("1", "4"):
+        monkeypatch.setenv("SOLPROP_THREADS", threads)
+        results.append(transport(plane, [plate]))
+    (one, first), (four, second) = results
+    np.testing.assert_array_equal(one.samples, four.samples)
+    assert first.elements[0].diagnostics == second.elements[0].diagnostics
+    assert first.elements[0].energy_out == second.elements[0].energy_out
+
+
+@pytest.mark.parametrize(
+    "space", [FreeGrid(200e-6, 16, 200e-6, 16), RadialGrid(200e-6, 16)]
+)
+def test_content_outside_the_index_range(space):
+    """Section 6.8: dropped and reported below 1e-12 of the peak, refused above."""
+    plane = _plane(space, waist=40e-6)
+    wavelength = 2 * np.pi * C / np.asarray(plane.grid.omega)
+    power = np.sum(np.abs(plane.samples) ** 2, axis=(0, 1))
+    edge = wavelength[np.argmax(power)] * 1.02
+
+    def short(model):
+        return dataclasses.replace(model, wavelength_range=(2e-7, float(edge)))
+
+    plate = LinearPlate(
+        _uniaxial(short(CALCITE_O), short(CALCITE_E)),
+        1e-5,
+        AIR,
+        "reflectionless",
+        orientation=_in_face(0.0),
+    )
+    beyond = wavelength > edge
+    assert np.any(beyond & (power > 0))
+    samples = np.array(plane.samples)
+    peak = np.max(np.abs(samples))
+    samples[:, :, beyond] *= 1e-8 * peak / np.max(np.abs(samples[:, :, beyond]))
+    weak = dataclasses.replace(plane, samples=samples)
+    out, report = transport(weak, [plate])
+    assert not np.any(out.samples[:, :, beyond])
+    assert report.elements[0].diagnostics["out_of_range_energy"] > 0.0
+    full = dataclasses.replace(plate, medium=CRYSTALS["calcite"])
+    whole, _ = transport(weak, [full])
+    np.testing.assert_array_equal(
+        out.samples[:, :, ~beyond], whole.samples[:, :, ~beyond]
+    )
+    samples[:, :, beyond] *= 1e4
+    with pytest.raises(CrystalError, match="outside its model's range"):
+        transport(dataclasses.replace(plane, samples=samples), [plate])
+
+
+def test_a_weak_seed_survives_by_default():
+    # A y-polarised copy at 1e-14 of the energy: kept by default, lost to a floor.
+    plane = _plane(
+        FreeGrid(200e-6, 16, 200e-6, 16), polarisation=(1.0, 1e-7), waist=40e-6
+    )
+    samples = np.array(plane.samples)
+    samples[:, 0, ::2] = 0.0  # the weak seed alone holds every other bin
+    plane = dataclasses.replace(plane, samples=samples)
+    plate = LinearPlate(
+        CRYSTALS["MgF2"], 1e-4, AIR, "reflectionless", orientation=_in_face(0.0)
+    )
+    kept, _ = transport(plane, [plate])
+    before = np.sum(np.abs(samples[:, 1, ::2]) ** 2)
+    assert np.sum(np.abs(kept.samples[:, 1, ::2]) ** 2) == pytest.approx(
+        before, rel=1e-9
+    )
+    lost, _ = transport(plane, [dataclasses.replace(plate, content_floor=1e-12)])
+    assert not np.any(lost.samples[:, 1, ::2])

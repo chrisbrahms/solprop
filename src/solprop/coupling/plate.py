@@ -76,6 +76,7 @@ import numpy as np
 from jaxtyping import Float
 
 from solprop import fourier
+from solprop._process import parallel_rows
 from solprop.constants import C
 from solprop.coupling.elements import (
     ElementResult,
@@ -109,8 +110,18 @@ __all__ = ["LinearPlate", "RadialPlateWarning"]
 
 _STEP = 1e-5
 """Relative step of the central differences in frequency and in kappa / k."""
-_CHUNK = 2**16
-"""Samples per chunk of the plate's solve."""
+_SAMPLE_BYTES = 1024
+"""The bytes counted per sample of the plate's solve (its 4x4 and 4x2 temporaries).
+
+They set the blocks of :func:`~solprop._process.parallel_rows`, 4096 samples each, and
+the size from which the solve takes the process's threads, 65536 samples.
+"""
+_RANGE_FLOOR = 1e-12
+"""The relative sample energy below which content out of the crystal's range drops.
+
+The plate has no index there, and a broad grid's spectrum holds tiny nonzero content on
+such bins; content above it is refused by the medium, by name.
+"""
 _KINK = 1e-3
 """The largest disagreement of a branch's one-sided slopes at the central column.
 
@@ -193,8 +204,12 @@ class LinearPlate:
         SEP 8's mask thresholds for the plate's branch solve.
     content_floor : float
         On a Cartesian plane, the relative sample energy below which a sample is
-        not solved but removed and reported (section 6.8's content mask). The
-        default 0 solves every sample that holds any field, which is exact.
+        not solved but removed and reported (section 6.8). The default 0 solves
+        every sample that holds any field; a positive floor is faster and loses
+        weak content (a weak seed or noise beside a strong pump), and its sharp
+        cut spills into the time window's edges at the floor's level. Content
+        outside a crystal's index-model range is dropped and reported below 1e-12
+        whatever the floor, and refused above it.
     edge_tolerance : float
         The largest share of the output field in the window's outer band
         (:class:`~solprop.coupling.FreeSpace`'s measure); above it the plate is
@@ -275,21 +290,62 @@ class LinearPlate:
             "cutoff_fraction": self.cutoff_fraction,
         }
         if isinstance(self.medium, CrystalMedium):
+            assert self.orientation is not None
+            if self.medium.optic_class == "uniaxial":
+                axis = self.orientation.rotation[:, 2]
+                return plate_transfer(
+                    omega, kappa_x, kappa_y, uniaxial=inside, optic_axis=axis, **common
+                )
             return plate_transfer(
                 omega, kappa_x, kappa_y, permittivity=inside, **common
             )
         return plate_transfer(omega, kappa_x, kappa_y, inside_index=inside, **common)
 
     def _inside(self, omega: np.ndarray) -> np.ndarray:
-        """Return the plate's permittivity in the plate frame, or its index."""
+        """Return what :meth:`_transfer` takes for `inside`, per frequency.
+
+        A uniaxial crystal's ordinary and extraordinary permittivities, shape
+        (..., 2); another crystal's tensor in the plate frame, shape (..., 3, 3); an
+        isotropic medium's index, shape (...).
+        """
         if isinstance(self.medium, CrystalMedium):
             assert self.orientation is not None
+            if self.medium.optic_class == "uniaxial":
+                return self.medium.principal_permittivity(omega)[..., 1:]
             return self.medium.permittivity_lab(omega, self.orientation)
         index = self.medium.index(omega)
         if np.any(np.abs(np.imag(index)) > 1e-12 * np.abs(np.real(index))):
             msg = "the prototype plate takes a lossless isotropic medium"
             raise CouplingError(msg)
         return np.real(index)
+
+    def _solvable_band(
+        self, spectrum: np.ndarray, weights: np.ndarray, state: SpatialState
+    ) -> tuple[np.ndarray, float]:
+        """Return the bins the plate has an index for, and the energy dropped off them.
+
+        A bin outside a crystal's index-model range is left out when no sample on it
+        holds more than :data:`_RANGE_FLOOR` (or a larger `content_floor`) of the
+        largest sample's energy; otherwise the medium refuses it by name.
+        """
+        band = _band(state.grid)
+        if not isinstance(self.medium, CrystalMedium):
+            return band, 0.0
+        omega = np.asarray(state.grid.omega)
+        wavelength = 2.0 * math.pi * C / np.where(band, omega, 1.0)
+        beyond = np.zeros_like(band)
+        for model in self.medium.permittivity:
+            shortest, longest = model.wavelength_range
+            beyond |= band & ((wavelength < shortest) | (wavelength > longest))
+        if not np.any(beyond):
+            return band, 0.0
+        energy = weights * np.sum(np.abs(spectrum) ** 2, axis=1)
+        peak = float(np.max(energy[:, band], initial=0.0))
+        floor = max(_RANGE_FLOOR, self.content_floor) * peak
+        occupied = beyond & (np.max(energy, axis=0) > floor)
+        if np.any(occupied):
+            self._inside(omega[occupied])  # refuses, naming the range
+        return band & ~beyond, float(np.sum(energy[:, beyond]))
 
     def _central(
         self, omega0: float, rotation: np.ndarray
@@ -501,8 +557,6 @@ class LinearPlate:
         """
         self._validate(state)
         grid = state.grid
-        band = _band(grid)
-        omega = np.asarray(grid.omega)[band]
         rotation = self._rotation()
         central = self._central(float(grid.omega0), rotation)
         self._refuse_degeneracy(central)
@@ -519,11 +573,13 @@ class LinearPlate:
         if self.displacement == "recentre":
             side_x = side_y = 0.0
         wrap = self._refuse_wrap(state, central, tau, (shift_x, shift_y))
-        n_a = np.real(self.outside.index(omega))
         weights = _sample_weights(state)
         spectrum = state.spectrum
         if state.n_pol == 1:
             spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
+        band, unranged = self._solvable_band(spectrum, weights, state)
+        omega = np.asarray(grid.omega)[band]
+        n_a = np.real(self.outside.index(omega))
         affine = np.exp(-1j * (phi + omega * tau))
         diagnostics: dict[str, float] = {}
         if isinstance(state.space, FreeGrid):
@@ -586,6 +642,7 @@ class LinearPlate:
             "translation_x": float(translation[0]),
             "translation_y": float(translation[1]),
             "edge_share": edge,
+            "out_of_range_energy": unranged,
             "branch_kink_delay": float(central["kink_delay"]),
             "branch_kink_shift": float(central["kink_shift"]),
         } | wrap
@@ -597,7 +654,7 @@ class LinearPlate:
             _measure(state, _flux(state)),
             _measure(after, _flux(after)),
             specified_loss=lost,
-            removed=dead,
+            removed=dead + unranged,
             extras=_Extras(diagnostics=diagnostics),
         )
         return ElementResult(after, report)
@@ -640,9 +697,10 @@ class LinearPlate:
         position[used_bins] = np.arange(used_bins.size)
         result = np.zeros_like(optics_all)
         lost = 0.0
-        for start in range(0, columns.size, _CHUNK):
-            c = columns[start : start + _CHUNK]
-            w = bins[start : start + _CHUNK]
+
+        def solve(rows: slice) -> tuple[float, float]:
+            """Solve some samples; return their Fresnel loss and removed energy."""
+            c, w = columns[rows], bins[rows]
             kx, ky = kappa_x[c], kappa_y[c]
             transfer = self._transfer(
                 omega[w], kx, ky, n_a[w], inside_used[position[w]], rotation
@@ -654,7 +712,8 @@ class LinearPlate:
             jones = transfer.jones * (affine[w] * linear)[:, None, None]
             optics = optics_all[c, :, w]  # (n_s, 2)
             result[c, :, w] = np.einsum("sij,sj->si", jones, optics)
-            dead += float(np.sum(energy[c, w][~transfer.live]))
+            unsolved = float(np.sum(energy[c, w][~transfer.live]))
+            reflected = 0.0
             if self.face == "fresnel":
                 b = np.einsum("sij,sj->si", transfer.forward, optics)
                 kept = np.einsum("sij,sj->si", transfer.middle, b)
@@ -663,7 +722,13 @@ class LinearPlate:
                 share = np.where(
                     norm > 0, 1.0 - np.sum(np.abs(kept) ** 2, -1) / safe, 0.0
                 )
-                lost += float(np.sum((share * energy[c, w])[transfer.live]))
+                reflected = float(np.sum((share * energy[c, w])[transfer.live]))
+            return reflected, unsolved
+
+        if columns.size:
+            parts = parallel_rows(columns.size, columns.size * _SAMPLE_BYTES, solve)
+            lost = math.fsum(part[0] for part in parts)
+            dead += math.fsum(part[1] for part in parts)
         out = np.zeros_like(spectrum)
         out[:, :, band] = np.conj(result)
         diagnostics = {
@@ -690,15 +755,9 @@ class LinearPlate:
         phis = 2 * np.pi * np.arange(count) / count
         rings = np.asarray(space.k_r)
         out = np.zeros_like(spectrum)
-        n_band = omega.size
-        step = max(1, _CHUNK // max(n_band * count, 1))
-        error_sq = 0.0
-        norm_sq = 0.0
-        kappa_sq = 0.0
-        lost = 0.0
-        dead = 0.0
-        for start in range(0, rings.size, step):
-            cols = slice(start, min(start + step, rings.size))
+
+        def solve(cols: slice) -> tuple[float, float, float, float, float]:
+            """Solve some rings; return their loss, removed energy and sums."""
             kr = rings[cols, None, None]
             kx = kr * np.cos(phis)[None, :, None]
             ky = kr * np.sin(phis)[None, :, None]
@@ -731,18 +790,24 @@ class LinearPlate:
             out[cols] = block
             energy_w = weights[cols][:, band]
             power = np.sum(np.abs(optics) ** 2, axis=1)
-            dead += float(np.sum((energy_w * power)[~live]))
+            dead = float(np.sum((energy_w * power)[~live]))
             residual = np.einsum("rmwij,rjw->rmwi", jones - approx[:, None], optics)
-            error_sq += float(
+            error_sq = float(
                 np.sum(energy_w * np.mean(np.sum(np.abs(residual) ** 2, -1), axis=1))
             )
-            norm_sq += float(np.sum(energy_w * power))
-            kappa_sq += float(np.sum(energy_w * power * kr[:, 0] ** 2))
+            norm_sq = float(np.sum(energy_w * power))
+            kappa_sq = float(np.sum(energy_w * power * kr[:, 0] ** 2))
+            lost = 0.0
             if self.face == "fresnel":
                 kept = np.einsum("rwij,rjw->rwi", approx, optics)
-                lost += float(
-                    np.sum(energy_w * (power - np.sum(np.abs(kept) ** 2, -1)))
-                )
+                lost = float(np.sum(energy_w * (power - np.sum(np.abs(kept) ** 2, -1))))
+            return lost, dead, error_sq, norm_sq, kappa_sq
+
+        samples = rings.size * omega.size * count
+        parts = parallel_rows(rings.size, samples * _SAMPLE_BYTES, solve)
+        lost, dead, error_sq, norm_sq, kappa_sq = (
+            math.fsum(column) for column in zip(*parts, strict=True)
+        )
         estimate = math.sqrt(error_sq / norm_sq) if norm_sq > 0 else 0.0
         rms_kappa = math.sqrt(kappa_sq / norm_sq / 2) if norm_sq > 0 else 0.0
         walk = [

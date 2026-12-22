@@ -58,6 +58,7 @@ from solprop.crystal.face import (
     outside_vectors,
     sp_frame,
 )
+from solprop.crystal.uniaxial import uniaxial_branches
 from solprop.exceptions import CrystalError
 
 __all__ = [
@@ -149,6 +150,29 @@ class PlateTransfer:
     live: Bool[np.ndarray, "..."]
 
 
+def _crystal_branches(
+    permittivity: np.ndarray | None,
+    uniaxial: np.ndarray | None,
+    optic_axis: np.ndarray | None,
+    samples: tuple[np.ndarray, np.ndarray, np.ndarray],
+    **thresholds: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return a crystal's mask, forward roots and electric vectors, slow first.
+
+    A uniaxial crystal in closed form, any other by SEP 8's solver; `samples` holds
+    ``omega`` and the tangential wavevector, `thresholds` the mask's two.
+    """
+    if uniaxial is not None:
+        assert optic_axis is not None
+        return uniaxial_branches(
+            uniaxial[..., 0], uniaxial[..., 1], optic_axis, *samples, **thresholds
+        )
+    assert permittivity is not None
+    tensor = np.broadcast_to(permittivity, (*samples[0].shape, 3, 3))
+    table = masked_branches(tensor, *samples, **thresholds)
+    return table.admitted, table.branches.k_z, table.branches.electric
+
+
 def plate_transfer(
     omega: Float[np.ndarray, "..."],
     kappa_x: Float[np.ndarray, "..."],
@@ -160,6 +184,8 @@ def plate_transfer(
     model: FaceModel,
     permittivity: Float[np.ndarray, "... 3 3"] | None = None,
     inside_index: Float[np.ndarray, "..."] | None = None,
+    uniaxial: Float[np.ndarray, "... 2"] | None = None,
+    optic_axis: Float[np.ndarray, "3"] | None = None,
     separation_margin: float = 1e-3,
     cutoff_fraction: float = 0.05,
 ) -> PlateTransfer:
@@ -187,7 +213,14 @@ def plate_transfer(
         A crystal plate's relative permittivity in the plate frame, shape
         (..., 3, 3), real symmetric.
     inside_index : numpy.ndarray or None
-        An isotropic plate's real index, shape (...). Exactly one of the two.
+        An isotropic plate's real index, shape (...).
+    uniaxial : numpy.ndarray or None
+        A uniaxial plate's ordinary and extraordinary relative permittivities, shape
+        (..., 2), solved in closed form
+        (:func:`~solprop.crystal.uniaxial.uniaxial_branches`). Exactly one of
+        `permittivity`, `inside_index` and `uniaxial` is given.
+    optic_axis : numpy.ndarray or None
+        The optic axis of a `uniaxial` plate, a unit vector in the plate frame.
     separation_margin, cutoff_fraction : float
         SEP 8's mask thresholds (:func:`~solprop.crystal.branches.masked_branches`).
 
@@ -199,10 +232,15 @@ def plate_transfer(
     Raises
     ------
     CrystalError
-        If neither or both of `permittivity` and `inside_index` are given.
+        If not exactly one of `permittivity`, `inside_index` and `uniaxial` is
+        given, or `uniaxial` and `optic_axis` are not given together.
     """
-    if (permittivity is None) == (inside_index is None):
-        msg = "give a crystal plate's permittivity or an isotropic plate's index"
+    given = sum(v is not None for v in (permittivity, inside_index, uniaxial))
+    if given != 1 or (uniaxial is None) != (optic_axis is None):
+        msg = (
+            "give one of a crystal plate's permittivity, an isotropic plate's index "
+            "and a uniaxial plate's principal permittivities with its optic axis"
+        )
         raise CrystalError(msg)
     omega, kappa_x, kappa_y, n_a = np.broadcast_arrays(
         *(
@@ -228,18 +266,15 @@ def plate_transfer(
         roots = np.stack([root, root], axis=-1)
         axes = np.zeros((*omega.shape, 2, 2))
     else:
-        assert permittivity is not None
-        table = masked_branches(
-            np.broadcast_to(permittivity, (*omega.shape, 3, 3)),
-            omega,
-            q_x,
-            q_y,
+        admitted, roots, electric = _crystal_branches(
+            permittivity,
+            uniaxial,
+            optic_axis,
+            (omega, q_x, q_y),
             separation_margin=separation_margin,
             cutoff_fraction=cutoff_fraction,
         )
-        live &= table.admitted
-        roots = table.branches.k_z
-        electric = table.branches.electric
+        live &= admitted
         inside = branch_vectors(electric, roots, omega, q_x, q_y)
         transverse = (rotation @ electric)[..., :2, :]
         size = np.linalg.norm(transverse, axis=-2, keepdims=True)
