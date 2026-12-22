@@ -142,6 +142,12 @@ An energy and not a delay: in a spectrum's empty wings even a thin plate's delay
 the window, and a numerical background of 1e-8 of the peak, over the whole band, puts a
 few 1e-7 of the energy there.
 """
+_BACK_SHARE = 1e-4
+"""The largest share of the energy that may arrive at the plate's other face.
+
+A steep wave can travel forwards along the beam and still away from a tilted entrance
+face. It has no transfer here; below this share it is removed and reported.
+"""
 _KINK = 1e-3
 """The largest disagreement of a branch's one-sided slopes at the central column.
 
@@ -321,6 +327,66 @@ def _solve_blocks[T](
         lambda some: [solve(block) for block in blocks[some]],
     )
     return [result for part in parts for result in part]
+
+
+def _undefine_branches(diagnostics: dict[str, float]) -> None:
+    """Set the branch derivatives to NaN where the carrier's branches have none.
+
+    A branch degeneracy (:data:`_KINK`) admitted under a stated delay: the centred
+    differences there are the mean of two one-sided slopes, no branch's own.
+    """
+    if max(diagnostics["branch_kink_delay"], diagnostics["branch_kink_shift"]) <= _KINK:
+        return
+    for key in diagnostics:
+        if key.startswith(("group_delay_", "round_trip_", "displacement_")):
+            diagnostics[key] = math.nan
+
+
+def _refuse_astray(astray: float, energy: float) -> float:
+    """Refuse energy that meets the plate's other face; return its share.
+
+    - ``astray``, ``energy``: that energy and the whole input's, J.
+    """
+    share = astray / energy if energy > 0.0 else 0.0
+    if share > _BACK_SHARE:
+        msg = (
+            f"{share:.3e} of the energy travels away from the plate's entrance face "
+            f"and would meet its other face, above {_BACK_SHARE:g}: a wave's angle to "
+            "the beam and the plate's tilt exceed 90 degrees together. Reduce the "
+            "tilt, or the angles in the beam"
+        )
+        raise CouplingError(msg)
+    return share
+
+
+def _ring_jones(
+    transfer: PlateTransfer,
+) -> Complex[np.ndarray, "n_r n_band 2 2"]:
+    r"""Return the one matrix per ring and bin that stands for a ring of azimuths.
+
+    ``J_rad = U H`` (SEP 62 section 4.7). ``U`` is the unitary polar factor of the
+    azimuthal mean of ``J``: the unitary matrix nearest the ring's own, and each
+    eigenpolarisation's mean phase where the phases vary little. ``H`` is the root of
+    the mean transmittance matrix in the vector flux, so that the ring's transmitted
+    energy is the azimuthal mean for every input; it is 1 for reflectionless faces.
+    Exact at ``kappa = 0``.
+
+    - ``transfer``: solved at equally spaced azimuths, axes (ring, azimuth, bin).
+    """
+    left, _, right = np.linalg.svd(np.mean(transfer.jones, axis=1))
+    inside = transfer.middle @ transfer.forward
+
+    def mean_square(m: np.ndarray) -> np.ndarray:
+        return np.mean(np.conj(np.swapaxes(m, -1, -2)) @ m, axis=1)
+
+    # A ring's mean input flux per unit |E_perp|^2 is 1 + q^2 / (2 k_z^2), a scalar.
+    scale = 0.5 * np.trace(mean_square(transfer.forward), axis1=-2, axis2=-1)
+    values, vectors = np.linalg.eigh(mean_square(inside))
+    values = np.maximum(values, 0.0) / np.where(scale > 0.0, scale, 1.0)[..., None]
+    root = (vectors * np.sqrt(values)[..., None, :]) @ np.conj(
+        np.swapaxes(vectors, -1, -2)
+    )
+    return left @ right @ root
 
 
 @dataclass(frozen=True, eq=False)
@@ -543,6 +609,15 @@ class LinearPlate:
         shift_y = -(phase[6] - phase[5]) / (2 * h * k)
         # The centred differences cannot see a kink (a conical point gives the mean
         # of the two one-sided slopes at every step): compare the one-sided ones.
+        # There and back on one branch. The backward root at Q is minus the forward one
+        # at -Q (the permittivity is even in K), so the phase is [K(Q) + K(-Q)] d; the
+        # frame turned by pi about the normal gives -Q.
+        turned = rotation @ np.diag([-1.0, -1.0, 1.0])
+        back = self._transfer(omegas, kx, ky, n_out, self._inside(omegas), turned)
+        there = transfer.phase + back.phase
+        round_trip = (there[2] - there[0]) / (2 * h * omega0)
+        if not np.all(back.live[:3]):
+            round_trip = np.full(2, math.nan)
         kink_delay = np.abs(phase[2] - 2 * phase[1] + phase[0]) / (h * omega0)
         kink_x = np.abs(phase[4] - 2 * phase[1] + phase[3]) / (h * k)
         kink_y = np.abs(phase[6] - 2 * phase[1] + phase[5]) / (h * k)
@@ -551,8 +626,7 @@ class LinearPlate:
             "delays": delays,
             "shift_x": shift_x,
             "shift_y": shift_y,
-            # There and back through the same plate between the same two planes.
-            "round_trip": 2 * delays,
+            "round_trip": round_trip,
             "axes": transfer.axes[1],
             "translation": self.thickness * normal,
             "kink_delay": float(np.max(kink_delay)) * C / self.thickness,
@@ -689,7 +763,8 @@ class LinearPlate:
         unwrapped, on the input, by its displacement at the carrier and the input's mean
         ``kappa``, less the `removed` shift (the one held or recentred); the share so
         carried beyond the window less its edge band is refused above
-        ``max(edge_tolerance, its share there before)``, as
+        ``max(edge_tolerance, its share there before)``, and the share carried past the
+        window's edge above `edge_tolerance`, as
         a hand-over's translation is
         (:func:`~solprop.coupling.elements._spatial_crossing`). A radial plane holds no
         displacement (the walk-off is averaged over the azimuth).
@@ -715,12 +790,13 @@ class LinearPlate:
         shift_x = np.asarray(at_beam["shift_x"]) - removed[0]
         shift_y = np.asarray(at_beam["shift_y"]) - removed[1]
         moves = [(float(shift_x[j]), float(shift_y[j])) for j in (0, 1)]
-        share, before = _spatial_crossing(contents, space, moves)
+        share, before, wrapped = _spatial_crossing(contents, space, moves)
         budget = max(self.edge_tolerance, before)
-        if share > budget:
+        if wrapped > self.edge_tolerance or share > budget:
             msg = (
                 f"the plate moves {share:.3e} of the input beyond the window "
-                f"less its outer band, above {budget:.3e}: the slow and fast "
+                f"less its outer band, against {budget:.3e}, and {wrapped:.3e} past "
+                f"its edge, against {self.edge_tolerance:g}: the slow and fast "
                 f"branches are left displaced by ({moves[0][0]:.3e}, "
                 f"{moves[0][1]:.3e}) m and ({moves[1][0]:.3e}, {moves[1][1]:.3e}) "
                 "m in the field, and the periodic window would wrap them back in; "
@@ -852,6 +928,7 @@ class LinearPlate:
             "branch_kink_delay": float(central["kink_delay"]),
             "branch_kink_shift": float(central["kink_shift"]),
         } | wrap
+        _undefine_branches(diagnostics)
         name = "isotropic" if isinstance(self.medium, SpatialMedium) else "crystal"
         tilt = 0.0 if self.tilt is None else float(self.tilt[1])
         report = _report(
@@ -909,8 +986,11 @@ class LinearPlate:
         result = np.zeros_like(optics_all)
         lost = 0.0
 
-        def solve(rows: slice) -> tuple[float, float, _Moves]:
-            """Solve some samples; return their loss, removed and moved energy."""
+        def solve(rows: slice) -> tuple[float, float, float, _Moves]:
+            """Solve some samples; return their loss, removed, astray and moved energy.
+
+            Astray is the part of the removed that meets the plate's other face.
+            """
             c, w = columns[rows], bins[rows]
             kx, ky = kappa_x[c], kappa_y[c]
             transfer = self._transfer(
@@ -930,6 +1010,7 @@ class LinearPlate:
             optics = optics_all[c, :, w]  # (n_s, 2)
             result[c, :, w] = np.einsum("sij,sj->si", jones, optics)
             unsolved = float(np.sum(energy[c, w][~transfer.live]))
+            astray = float(np.sum(energy[c, w][~transfer.facing]))
             reflected = 0.0
             if self.face == "fresnel":
                 b = np.einsum("sij,sj->si", transfer.forward, optics)
@@ -941,24 +1022,28 @@ class LinearPlate:
                 )
                 reflected = float(np.sum((share * energy[c, w])[transfer.live]))
             moved = limits.moved(transfer, optics, energy[c, w], w, omega.size)
-            return reflected, unsolved, moved
+            return reflected, unsolved, astray, moved
 
         moves = _Moves.none(omega.size)
+        astray = 0.0
         if columns.size:
             parts = _solve_blocks(columns.size, 1, solve)
             for part in parts:
-                moves = moves + part[2]
+                moves = moves + part[3]
             lost = math.fsum(part[0] for part in parts)
             dead += math.fsum(part[1] for part in parts)
+            astray = math.fsum(part[2] for part in parts)
+        away = _refuse_astray(astray, float(np.sum(energy)))
         out = np.zeros_like(spectrum)
         out[:, :, band] = np.conj(result)
         diagnostics = {
             "solved_samples": float(columns.size),
             "solved_share": float(columns.size / max(keep.size, 1)),
+            "back_facing_share": away,
         }
         return out, lost, dead, moves, diagnostics
 
-    def _radial(  # noqa: PLR0915, PLR0917 - the approximation, its estimate
+    def _radial(  # noqa: PLR0917 - the approximation, its estimate
         self,
         space: RadialGrid,
         spectrum: np.ndarray,
@@ -971,7 +1056,11 @@ class LinearPlate:
         affine: np.ndarray,
         limits: _Limits,
     ) -> tuple[np.ndarray, float, float, _Moves, dict[str, float]]:
-        """Apply approximation C; return spectrum, loss, removed and moved energy."""
+        """Apply one matrix per ring (:func:`_ring_jones`), with its error.
+
+        - Returns: the spectrum, the Fresnel loss, the removed energy, the energy moved
+          far, diagnostics.
+        """
         axes = eigen_axes(np.asarray(central["axes"]))
         count = int(self.azimuths)
         phis = 2 * np.pi * np.arange(count) / count
@@ -994,15 +1083,7 @@ class LinearPlate:
                 (group[None, None, ...], outer[None, None, :]),
             )
             jones = transfer.jones  # (nr, M, n_band, 2, 2)
-            eigen = np.einsum("ia,rmwij,jb->rmwab", axes, jones, axes)
-            diagonal = np.stack([eigen[..., 0, 0], eigen[..., 1, 1]], axis=-1)
-            first = diagonal[:, :1]
-            safe = np.where(np.abs(first) > 0, first, 1.0)
-            relative = np.angle(diagonal * np.conj(safe))
-            mean = np.mean(np.abs(diagonal), axis=1) * np.exp(
-                1j * (np.angle(safe[:, 0]) + np.mean(relative, axis=1))
-            )  # (nr, n_band, 2)
-            approx = np.einsum("ia,rwa,ja->rwij", axes, mean, axes)
+            approx = _ring_jones(transfer)  # (nr, n_band, 2, 2)
             live = np.all(transfer.live, axis=1)  # (nr, n_band)
             approx = np.where(live[..., None, None], approx, 0.0)
             optics = np.conj(spectrum[cols][:, :, band])  # (nr, 2, n_band)

@@ -31,6 +31,7 @@ from solprop.coupling import (
     ThinLens,
     transport,
 )
+from solprop.coupling.elements import _translation_factor
 from solprop.crystal import (
     CrystalFrame,
     CrystalLaunch,
@@ -38,6 +39,7 @@ from solprop.crystal import (
     CrystalOrientation,
 )
 from solprop.exceptions import OffAxisWarning, TranslationError
+from solprop.fourier import spectrum_to_internal, spectrum_to_optics
 from solprop.grid import FieldGrid, LineGrid
 from solprop.physdata import OptmatGlass, SellmeierGlass
 from solprop.pulses import GaussianPulse, SpatialPulse
@@ -376,6 +378,31 @@ def test_a_weak_satellite_across_the_edge_is_judged_against_the_budget(
         # The share named is the satellite's, to its own tail inside the band.
         carried = float(str(caught.value).split("carries ")[1].split(" ")[0])
         assert carried == pytest.approx(share, rel=1e-3)
+    else:
+        _realise(_plane(plane))
+
+
+@pytest.mark.parametrize("right", [0.01, 0.0])
+def test_a_beam_leaving_the_edge_band_does_not_hide_one_that_wraps(right):
+    # +0.48 mm on a period of 2.4 mm: a lobe with 2 % of the energy moves out of the
+    # left edge band, and one with 1 % moves from +0.94 mm past the edge. The share
+    # outside the usable window falls from 2 % to 1 %; the wrap alone is refused.
+    # A pulse is not built at the window's edge, so each lobe is built where the
+    # periodic move puts it, and moved back.
+    held = PlaneGeometry(0.0, held=(4.8e-4, 0.0))
+    plane = _lobes((-0.66e-3, 0.48e-3), (0.02e-6, 0.97e-6), geometry=held)
+    samples = np.asarray(plane.samples)
+    if right:
+        samples = (
+            samples
+            + _lobes((-0.98e-3, 0.0), (right * 1e-6, 1e-15), geometry=held).samples
+        )
+    internal = spectrum_to_internal(samples, kind=GRID.kind)
+    back = internal * _translation_factor(SPACE, (-4.8e-4, 0.0))[:, None, None]
+    plane = dataclasses.replace(plane, samples=spectrum_to_optics(back, kind=GRID.kind))
+    if right:
+        with pytest.raises(TranslationError, match=r"past the window's edge"):
+            _realise(_plane(plane))
     else:
         _realise(_plane(plane))
 

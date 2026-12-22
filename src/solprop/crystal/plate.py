@@ -140,6 +140,10 @@ class PlateTransfer:
     live : numpy.ndarray
         Where the outside medium and the plate both propagate the sample, and the
         sample is on SEP 8's mask, shape (...).
+    facing : numpy.ndarray
+        Where the wave outside travels towards the entrance face, ``K_z > 0``, shape
+        (...). A propagating wave off it meets the plate's other face, and is not
+        `live`; an evanescent one counts as facing.
     entrance : numpy.ndarray
         ``T_in``, plate (s, p) amplitudes to equal-flux branch amplitudes, shape
         (..., 2, 2).
@@ -158,6 +162,7 @@ class PlateTransfer:
     middle: Complex[np.ndarray, "... 2 2"]
     axes: Float[np.ndarray, "... 2 2"]
     live: Bool[np.ndarray, "..."]
+    facing: Bool[np.ndarray, "..."]
     entrance: Inexact[np.ndarray, "... 2 2"]
     delay: Float[np.ndarray, "... 2"] | None = None
     shift: Float[np.ndarray, "... 2 2"] | None = None
@@ -344,7 +349,8 @@ def plate_transfer(  # noqa: PLR0915 - one pass over the transfer's parts
     wave = np.stack([kappa_x, kappa_y, k_z], axis=-1)
     plate_wave = wave @ rotation  # K = R^T k, row-vector form
     q_x, q_y, k_z_plate = plate_wave[..., 0], plate_wave[..., 1], plate_wave[..., 2]
-    live &= k_z_plate > 0.0
+    facing = ~live | (k_z_plate > 0.0)
+    live &= facing
     outside, _, outside_live = outside_vectors(n_a, omega, q_x, q_y)
     live &= outside_live
     if inside_index is not None:
@@ -418,6 +424,7 @@ def plate_transfer(  # noqa: PLR0915 - one pass over the transfer's parts
         middle=np.where(dead, 0.0, middle),
         axes=np.where(dead, 0.0, axes),
         live=live,
+        facing=facing,
         entrance=np.where(dead, 0.0, maps.entrance),
         delay=delay,
         shift=shift,

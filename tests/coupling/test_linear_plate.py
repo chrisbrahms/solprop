@@ -30,6 +30,7 @@ from solprop.coupling import (
     RadialPlateWarning,
     transport,
 )
+from solprop.coupling.plate import _ring_jones
 from solprop.crystal import CrystalMedium, CrystalOrientation
 from solprop.crystal.gauge import optic_axes
 from solprop.crystal.plate import plate_transfer, tilt_rotation
@@ -1123,6 +1124,10 @@ def test_a_stated_delay_in_the_window_is_admitted_at_a_conical_point():
     diag = report.elements[0].diagnostics
     # The cone's half-angle sets the kink: measured 0.125 rad against 1e-3.
     assert diag["branch_kink_shift"] > 0.1
+    # No branch has a delay or a displacement there, and the report says so.
+    for name in ("group_delay", "round_trip_delay"):
+        assert math.isnan(diag[f"{name}_slow"])
+    assert math.isnan(diag["displacement_fast_x"])
 
 
 @pytest.mark.parametrize("off", [1e-3, 1e-2])
@@ -1260,3 +1265,135 @@ def test_a_weak_seed_survives_by_default():
     )
     lost, _ = transport(plane, [dataclasses.replace(plate, content_floor=1e-12)])
     assert not np.any(lost.samples[:, 1, ::2])
+
+
+# ------------------------------------------------- one matrix per ring (V22)
+
+
+def _ring(retardance, *, turn=0.0, model="reflectionless", azimuths=128, axis=None):
+    """A plate of indices 1.5 and 1.7 solved round one ring, sin(theta) = 0.3.
+
+    The optic axis lies along the beam unless given; `turn` starts the azimuths off x.
+    """
+    phis = turn + 2 * np.pi * np.arange(azimuths) / azimuths
+    common = {
+        "uniaxial": np.array([1.5**2, 1.7**2]),
+        "optic_axis": np.array([0.0, 0.0, 1.0]) if axis is None else axis,
+        "outside_index": 1.0,
+        "rotation": np.eye(3),
+        "model": model,
+    }
+    kappa = (0.3 * K0 * np.cos(phis)[:, None], 0.3 * K0 * np.sin(phis)[:, None])
+    unit = plate_transfer(np.array([OMEGA]), *kappa, thickness=1e-6, **common)
+    split = float(unit.phase[0, 0, 0] - unit.phase[0, 0, 1])
+    transfer = plate_transfer(
+        np.array([OMEGA]), *kappa, thickness=1e-6 * retardance / split, **common
+    )
+    arrays = {
+        f.name: None if (v := getattr(transfer, f.name)) is None else v[None]
+        for f in dataclasses.fields(transfer)
+    }
+    return dataclasses.replace(transfer, **arrays)
+
+
+@pytest.mark.parametrize("retardance", [0.05, 1.0, 3.0, math.pi, 4.0])
+@pytest.mark.parametrize("azimuths", [16, 128])
+def test_a_ring_keeps_its_energy_whatever_the_retardance(retardance, azimuths):
+    # The optic axis along the beam: eigenpolarisations radial and azimuthal, so no
+    # fixed pair of axes diagonalises the ring. A mean of the diagonal's magnitudes
+    # kept 0.405 of the energy at pi.
+    ring = _ring(retardance, azimuths=azimuths)
+    matrix = _ring_jones(ring)[0, 0]
+    np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(2), atol=1e-12)
+
+
+def test_a_ring_with_the_optic_axis_along_the_beam_has_no_preferred_axis():
+    # By symmetry the matrix is a multiple of the identity, wherever the azimuths start;
+    # its error is the retardance's own, sin(delta / 2) rms.
+    for turn in (0.0, 0.1):
+        ring = _ring(0.3, turn=turn)
+        matrix = _ring_jones(ring)[0, 0]
+        np.testing.assert_allclose(matrix, matrix[0, 0] * np.eye(2), atol=1e-12)
+
+
+def test_a_fresnel_ring_transmits_the_azimuthal_mean_energy():
+    axis = np.array([1.0, 0.0, 1.0]) / math.sqrt(2)
+    ring = _ring(1.0, model="fresnel", axis=axis)
+    matrix = _ring_jones(ring)[0, 0]
+    rng = np.random.default_rng(3)
+    for _ in range(5):
+        field = rng.normal(size=2) + 1j * rng.normal(size=2)
+        sent = ring.middle[0, :, 0] @ ring.forward[0, :, 0] @ field
+        came = ring.forward[0, :, 0] @ field
+        exact = np.sum(np.abs(sent) ** 2) / np.sum(np.abs(came) ** 2)
+        kept = np.sum(np.abs(matrix @ field) ** 2) / np.sum(np.abs(field) ** 2)
+        assert exact < 0.95
+        assert kept == pytest.approx(exact, rel=1e-12)
+
+
+# ---------------------------------------- the satellite's delay, the other face
+
+
+@pytest.mark.parametrize(
+    ("axis", "expected"),
+    [
+        # Roots 1.449044 and -1.573558 at Q = 0.5 k (the dispersion equation).
+        ((1.0, 0.0, 1.0), 3.022603),
+        # An axis in the face: the roots are opposite, twice the forward delay.
+        ((1.0, 0.0, 0.0), None),
+    ],
+)
+def test_the_round_trip_uses_the_backward_root(axis, expected):
+    d = 0.1e-3
+    plate = LinearPlate(
+        uniaxial_medium(1.5, 1.7),
+        d,
+        AIR,
+        "reflectionless",
+        orientation=_axis_orientation(np.array(axis)),
+        tilt=("y", math.asin(0.5)),
+    )
+    _, report = transport(_plane(FreeGrid(1e-3, 32, 1e-3, 32)), [plate])
+    diag = report.elements[0].diagnostics
+    # The extraordinary wave, of the larger index, is the slow one.
+    forward, there = diag["group_delay_slow"], diag["round_trip_delay_slow"]
+    if expected is None:
+        assert there == pytest.approx(2 * forward, rel=1e-9)
+    else:
+        assert there * C / d == pytest.approx(expected, rel=1e-6)
+        assert abs(there / (2 * forward) - 1) > 0.03
+    assert diag["round_trip_delay_fast"] == pytest.approx(
+        2 * diag["group_delay_fast"], rel=1e-9
+    )
+
+
+def _with_steep_wave(space: FreeGrid, angle: float, share: float) -> FieldPlane:
+    """A beam along the axis and a copy at `angle` in x-z with `share` of its energy."""
+    plane = _plane(space, waist=20e-6)
+    samples = np.asarray(plane.samples)
+    columns = round(K0 * math.sin(angle) / float(np.asarray(space.k_x)[1]))
+    cube = samples.reshape(space.n_y, space.n_x, -1, plane.grid.n_omega)
+    both = cube + math.sqrt(share) * np.roll(cube, columns, axis=1)
+    return dataclasses.replace(plane, samples=both.reshape(samples.shape))
+
+
+def test_light_that_meets_the_other_face_is_told_from_evanescent_light():
+    # A plate of index 1 turned by 60 deg, so nothing refracts and every root is real.
+    # A wave at 40 deg to the axis, on the side away from the normal, has cos(100 deg)
+    # along the normal: it travels away from the entrance face.
+    space = FreeGrid(100e-6, 512, 100e-6, 16)
+    options = {"tilt": ("y", math.radians(60)), "displacement": "origin"}
+    plate = LinearPlate(
+        SpatialMedium(material=1.0 + 0j), 5e-6, AIR, "reflectionless", **options
+    )
+    shares = {}
+    for sign in (1, -1):
+        plane = _with_steep_wave(space, sign * math.radians(40), 1e-6)
+        _, report = transport(plane, [plate])
+        shares[sign] = report.elements[0].diagnostics["back_facing_share"]
+    away = max(shares, key=shares.__getitem__)
+    # The energy measure of the oblique copy carries cos(theta).
+    assert shares[away] == pytest.approx(1e-6 * math.cos(math.radians(40)), rel=0.02)
+    assert shares[-away] < 1e-12
+    with pytest.raises(CouplingError, match="would meet its other face"):
+        transport(_with_steep_wave(space, away * math.radians(40), 0.01), [plate])

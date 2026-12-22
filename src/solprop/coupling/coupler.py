@@ -466,8 +466,9 @@ def _on_port_axis(plane: FieldPlane) -> FieldPlane:
     cleared. A line moves in x only; a radial plane holds no shift.
 
     - Raises: CouplingError if the plane has no medium to weigh its content, or the
-      translation would carry more than ``max(_EDGE_TOLERANCE, the share there
-      before)`` of the field beyond the window less its edge band (where the
+      translation would carry more than ``_EDGE_TOLERANCE`` of the field past the
+      window's edge, whatever lay near it, or more than ``max(_EDGE_TOLERANCE, the
+      share there before)`` of the field beyond the window less its edge band (where the
       periodic translation would wrap it back in), or into the edge band.
     """
     held = plane.geometry.held
@@ -485,17 +486,22 @@ def _on_port_axis(plane: FieldPlane) -> FieldPlane:
     internal = fourier.spectrum_to_internal(plane.samples, kind=kind)
     state = SpatialState(plane.grid, space, internal, plane.medium)
     move = (held[0], 0.0 if isinstance(space, LineGrid) else held[1])
-    crossing, before = _translation_crossing(state, move)
+    crossing, before, wrapped = _translation_crossing(state, move)
     moved = state.with_spectrum(
         internal * _translation_factor(space, move)[:, None, None]
     )
     edge, prior = _edge_share(moved), _edge_share(state)
-    if crossing > max(_EDGE_TOLERANCE, before) or edge > max(_EDGE_TOLERANCE, prior):
+    if (
+        wrapped > _EDGE_TOLERANCE
+        or crossing > max(_EDGE_TOLERANCE, before)
+        or edge > max(_EDGE_TOLERANCE, prior)
+    ):
         msg = (
             f"the plane's held shift ({held[0]:.3e}, {held[1]:.3e}) m, translated "
             "into its window to put the window on the port's axis, carries "
             f"{crossing:.3e} of its energy beyond the window less its outer band "
-            f"and leaves {edge:.3e} in the band (budget {_EDGE_TOLERANCE:g}): the "
+            f"({wrapped:.3e} beyond the whole window) and leaves {edge:.3e} in the "
+            f"band (budget {_EDGE_TOLERANCE:g}): the "
             "periodic translation would wrap it back in. Widen the window, or "
             "recentre the beam (Recentre) before the port"
         )

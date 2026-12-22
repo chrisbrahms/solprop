@@ -24,11 +24,12 @@ from solprop.coupling.elements import (
     SpectralTransfer,
     ThinLens,
     TransmissionMask,
+    _delay_crossing,
     _inner_bounds,
     _spatial_crossing,
 )
 from solprop.exceptions import CouplingError
-from solprop.grid import EnvelopeGrid, FreeGrid, LineGrid, RadialGrid
+from solprop.grid import EnvelopeGrid, FieldGrid, FreeGrid, LineGrid, RadialGrid
 from solprop.optics import (
     Chain,
     ChirpedMirror,
@@ -708,11 +709,50 @@ def test_a_translation_counts_content_across_a_corner_once():
     content = np.zeros(space.n_x * space.n_y)
     content[[corner, side, centre]] = (1.0, 2.0, 5.0)
     move = (0.3 * (high_x - low_x), 0.3 * (high_y - low_y))
-    crossing, before = _spatial_crossing(content[None], space, [move])
+    crossing, before, _ = _spatial_crossing(content[None], space, [move])
     # Exact: a sum of three of the eight units, divided by the total.
     assert crossing == pytest.approx(3.0 / 8.0, rel=1e-15)
     assert before == 0.0
     # Two parts moved apart: only the part moved out counts.
     parts = np.stack([content, content])
-    crossing, _ = _spatial_crossing(parts, space, [move, (0.0, 0.0)])
+    crossing, _, _ = _spatial_crossing(parts, space, [move, (0.0, 0.0)])
     assert crossing == pytest.approx(3.0 / 16.0, rel=1e-15)
+
+
+def _shares_at(axis, positions, shares):
+    """Put each share of the energy on the axis node nearest its position."""
+    content = np.zeros(np.size(axis))
+    for at, share in zip(positions, shares, strict=True):
+        content[np.argmin(np.abs(np.asarray(axis) - at))] += share
+    return content
+
+
+@pytest.mark.parametrize("right", [0.01, 5e-5, 0.0])
+def test_light_leaving_the_edge_band_does_not_hide_light_that_wraps(right):
+    # On a period of 2.4 mm, a move of +0.48 mm takes 2 % out of the left edge band and
+    # `right` from +0.94 mm past the edge at +1.2 mm, to -0.98 mm. The share outside the
+    # usable window falls, so only the share past the edge itself shows the wrap.
+    space = LineGrid(1.2e-3, 240)
+    content = _shares_at(space.x, (-1.14e-3, 0.0, 0.94e-3), (0.02, 0.98 - right, right))
+    crossing, before, wrapped = _spatial_crossing(
+        content[None], space, [(0.48e-3, 0.0)]
+    )
+    assert before == pytest.approx(0.02, rel=1e-12)
+    assert crossing == pytest.approx(right, rel=1e-12, abs=1e-15)
+    assert wrapped == pytest.approx(right, rel=1e-12, abs=1e-15)
+
+
+def test_a_delay_counts_what_passes_the_period_apart_from_the_collar():
+    grid = FieldGrid.from_limits(1e-3, 800e-9, (650e-9, 1.0e-6), 0.9e-12)
+    t = np.asarray(grid.t)
+    first, last = float(t[0]), float(t[-1])
+    span = last - first
+    power = _shares_at(
+        t, (first + 0.02 * span, 0.0, last - 0.1 * span), (0.02, 0.97, 0.01)
+    )
+    crossing, before, wrapped = _delay_crossing(power[None], grid, [0.2 * span])
+    assert before >= 0.02
+    assert crossing == pytest.approx(0.01, rel=1e-12)
+    assert wrapped == pytest.approx(0.01, rel=1e-12)
+    # Nothing moved, nothing wraps, whatever the edge holds.
+    assert _delay_crossing(power[None], grid, [0.0])[2] == 0.0

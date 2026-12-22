@@ -742,6 +742,18 @@ def _inner_bounds(space: FreeGrid) -> tuple[tuple[float, float], tuple[float, fl
     )
 
 
+def _full_bounds(at: Float[np.ndarray, " n"]) -> tuple[float, float]:
+    """Return the range one period covers, half a cell past the end nodes.
+
+    A single node (a line's y) bounds nothing.
+    """
+    nodes = np.unique(at)
+    if nodes.size < 2:
+        return -math.inf, math.inf
+    half = 0.5 * float(nodes[1] - nodes[0])
+    return float(nodes[0]) - half, float(nodes[-1]) + half
+
+
 def _outside_share(
     content: Float[np.ndarray, " n"],
     positions: Sequence[Float[np.ndarray, " n"]],
@@ -762,34 +774,41 @@ def _spatial_crossing(
     contents: Float[np.ndarray, "n_parts n_nodes"],
     space: FreeGrid,
     moves: Sequence[tuple[float, float]],
-) -> tuple[float, float]:
-    """Return the shares that moves carry out of the window less its edge band.
+) -> tuple[float, float, float]:
+    """Return the shares that moves carry past the window's edges, and into its band.
 
     A periodic translation by a move (m, x and y) wraps content that leaves the
     window back inside it, where no edge test sees it. Each part's node content (a
     branch of a plate, or the whole field) is moved by its own move, unwrapped; the
     first share is the content whose moved node lies outside the window less its
     edge band (:func:`_inner_bounds`), the union of either boundary (a corner counts
-    once), and the second the content outside it before any move, both relative to
-    the total. ``(0, 0)`` for a zero field. A line's y move is ignored.
+    once), the second the content outside it before any move, and the third the
+    content carried past the whole window's edge (:func:`_full_bounds`), which wraps.
+    All are relative to the total; zeros for a zero field. A line's y move is ignored.
+
+    The first is compared with the second, so that a beam already in the edge band may
+    move; the third needs a fixed budget, since the light in the band before the move
+    need not be the light that wraps.
     """
     total = float(np.sum(contents))
     if total == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     x, y = _nodes(space)
     bounds = _inner_bounds(space)
     line = isinstance(space, LineGrid)
-    crossing = sum(
-        _outside_share(part, (x + move[0], y + (0.0 if line else move[1])), bounds)
-        for part, move in zip(contents, moves, strict=True)
-    )
+    period = (_full_bounds(x), _full_bounds(y))
+    crossing = wrapped = 0.0
+    for part, move in zip(contents, moves, strict=True):
+        at = (x + move[0], y + (0.0 if line else move[1]))
+        crossing += _outside_share(part, at, bounds)
+        wrapped += _outside_share(part, at, period)
     before = _outside_share(np.sum(contents, axis=0), (x, y), bounds)
-    return crossing / total, before / total
+    return crossing / total, before / total, wrapped / total
 
 
 def _translation_crossing(
     state: SpatialState, move: tuple[float, float]
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
     """Return :func:`_spatial_crossing` of a Cartesian state moved by `move`.
 
     The node content is the reference measure of :func:`_edge_share`.
@@ -804,24 +823,26 @@ def _delay_crossing(
     power: Float[np.ndarray, "n_parts n_t"],
     grid: TimeGrid,
     delays: Sequence[float],
-) -> tuple[float, float]:
-    """Return the shares that delays carry out of the time window less its collar.
+) -> tuple[float, float, float]:
+    """Return the shares that delays carry past the time window, and into its collar.
 
     The temporal counterpart of :func:`_spatial_crossing`: each part's power in
     time is delayed by its own delay (s, later for positive), unwrapped, against
-    the requested window ``[t_collar.one_low, t_collar.one_high]``.
+    the requested window ``[t_collar.one_low, t_collar.one_high]`` and, for the third
+    share, against the whole period.
     """
     total = float(np.sum(power))
     if total == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     t = np.asarray(grid.t, dtype=np.float64)
     bounds = [(grid.t_collar.one_low, grid.t_collar.one_high)]
-    crossing = sum(
-        _outside_share(part, (t + delay,), bounds)
-        for part, delay in zip(power, delays, strict=True)
-    )
+    period = [_full_bounds(t)]
+    crossing = wrapped = 0.0
+    for part, delay in zip(power, delays, strict=True):
+        crossing += _outside_share(part, (t + delay,), bounds)
+        wrapped += _outside_share(part, (t + delay,), period)
     before = _outside_share(np.sum(power, axis=0), (t,), bounds)
-    return crossing / total, before / total
+    return crossing / total, before / total, wrapped / total
 
 
 def _round_trip_error(state: SpatialState) -> float:

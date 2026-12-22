@@ -817,15 +817,21 @@ def _refuse_crossing(state: SpatialState, move: tuple[float, float]) -> None:
 
     The budget is ``max(_EDGE_TOLERANCE, the share outside it before)``: the edge
     test's, so that a beam already reaching into the band may move as far as it
-    already is there, and no further.
+    already is there, and no further. What passes the whole window's edge wraps, and
+    has the fixed budget `_EDGE_TOLERANCE`: the light in the band before the move may
+    be other light.
     """
-    crossing, before = _translation_crossing(state, move)
+    crossing, before, wrapped = _translation_crossing(state, move)
     budget = max(_EDGE_TOLERANCE, before)
+    where = "beyond the window less its outer band"
+    if crossing <= budget:
+        crossing, budget = wrapped, _EDGE_TOLERANCE
+        where = "past the window's edge"
     if crossing > budget:
         msg = (
             f"a plane member placed at its laboratory position ({move[0]:.3e}, "
             f"{move[1]:.3e}) m from the run's axis carries {crossing:.3e} of its "
-            "energy beyond the window less its outer band (unwrapped), above "
+            f"energy {where} (unwrapped), above "
             f"{budget:.3e}; the periodic translation would wrap it back in: widen "
             "the window or recentre the plane (Recentre) before launching it"
         )
@@ -845,7 +851,9 @@ def _refuse_delay(
     the window less its temporal collar
     (:func:`~solprop.coupling.elements._delay_crossing`), or the delayed member's
     power share in the collar, exceeds ``max(_EDGE_TOLERANCE, its share there
-    before)``. The power centroid plus the delay, the unwrapped arrival, is reported.
+    before)``, or when more than `_EDGE_TOLERANCE` passes the whole window's edge,
+    whatever lay in the collar before. The power centroid plus the delay, the
+    unwrapped arrival, is reported.
 
     - ``field``: Optics-convention samples before the re-referencing.
     - ``delay``: The member's delay from the run's time origin, s.
@@ -867,18 +875,19 @@ def _refuse_delay(
     total = float(np.sum(before))
     if total == 0.0:
         return
-    crossing, prior = _delay_crossing(before[None], grid, [delay])
+    crossing, prior, wrapped = _delay_crossing(before[None], grid, [delay])
     after = power(field * np.exp(1j * omega * delay)[None, None, :])
     share = float(np.sum(after[outer])) / total
     budget = max(_EDGE_TOLERANCE, prior)
-    if crossing <= budget and share <= budget:
+    if crossing <= budget and share <= budget and wrapped <= _EDGE_TOLERANCE:
         return
     arrival = float(before @ t) / total + delay
     msg = (
         f"a plane member re-referenced to the run's time origin is delayed by "
         f"{delay:.3e} s and arrives at {arrival:.3e} s (power centroid), carrying "
         f"{crossing:.3e} of its power beyond the time window less its collar "
-        f"(unwrapped) and leaving {share:.3e} in the collar, above {budget:.3e}; the "
+        f"(unwrapped) and leaving {share:.3e} in the collar, against {budget:.3e}, "
+        f"and {wrapped:.3e} past the whole window, against {_EDGE_TOLERANCE:g}; the "
         f"time window less its collar spans [{collar.one_low:.3e}, "
         f"{collar.one_high:.3e}] s and the periodic delay would wrap it: widen the "
         "time window, or launch the members from planes whose references are closer"
