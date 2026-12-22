@@ -33,7 +33,12 @@ from solprop.coupling import (
 from solprop.crystal import CrystalMedium, CrystalOrientation
 from solprop.crystal.gauge import optic_axes
 from solprop.crystal.plate import plate_transfer, tilt_rotation
-from solprop.exceptions import CouplingError, CrystalError, WindowDelayWarning
+from solprop.exceptions import (
+    CouplingError,
+    CrystalError,
+    WindowDelayWarning,
+    WindowShiftWarning,
+)
 from solprop.fourier import spectrum_to_internal
 from solprop.grid import EnvelopeGrid, FreeGrid, RadialGrid
 from solprop.physdata import SellmeierGlass, magnesium_fluoride
@@ -959,6 +964,98 @@ def test_a_one_window_shift_left_in_the_field_is_refused():
     # The lateral colour over the band moves the centroid from the carrier's
     # displacement (measured 3.9e-5).
     assert shift == pytest.approx(d * _bk7_shift_per_thickness(alpha), rel=1e-4)
+
+
+@pytest.mark.parametrize("kind", ["isotropic", "uniaxial", "biaxial"])
+def test_each_waves_motion_is_the_derivative_of_its_phase(kind):
+    # The delay d phi / d omega and displacement -d phi / d kappa that the plate takes
+    # from each plane wave's group velocity, against central differences of the phase
+    # itself, for a tilted dispersive plate at random angles.
+    rng = np.random.default_rng(4)
+    omega = OMEGA * rng.uniform(0.9, 1.2, 40)
+    kx, ky = (omega / C) * rng.uniform(-0.3, 0.3, (2, 40))
+    turn = _on_axis(np.array([0.3, 0.5, 0.8]))
+    medium, orientation = {
+        "isotropic": (SpatialMedium(material=BK7), None),
+        "uniaxial": (CRYSTALS["calcite"], turn),
+        "biaxial": (BIAXIAL, turn),
+    }[kind]
+    plate = LinearPlate(
+        medium, 1e-3, AIR, "reflectionless", tilt=("y", 0.4), orientation=orientation
+    )
+    rotation = plate._rotation()
+
+    def solve(w, x, y, group=None):
+        n_a = np.real(AIR.index(w))
+        return plate._transfer(w, x, y, n_a, plate._inside(w), rotation, group)
+
+    def phase(w, x, y):
+        lateral = (x * rotation[0, 2] + y * rotation[1, 2]) * plate.thickness
+        return solve(w, x, y).phase - lateral[:, None]
+
+    own = solve(omega, kx, ky, plate._group(omega))
+    assert np.all(own.live)
+    h, k = 1e-5, OMEGA / C
+    delay = (phase(omega * (1 + h), kx, ky) - phase(omega * (1 - h), kx, ky)) / (
+        2 * h * omega[:, None]
+    )
+    # The index models are differenced to one side at the first and last frequency
+    # (measured 2.6e-7 there, under 1e-8 elsewhere).
+    np.testing.assert_allclose(own.delay, delay, rtol=1e-6)
+    for axis, (dx, dy) in enumerate(((h * k, 0.0), (0.0, h * k))):
+        ends = phase(omega, kx + dx, ky + dy) - phase(omega, kx - dx, ky - dy)
+        np.testing.assert_allclose(
+            own.shift[..., axis], -ends / (2 * h * k), atol=1e-7 * plate.thickness
+        )
+
+
+def _crossed(space: FreeGrid, angle: float, trange: float = 400e-15) -> FieldPlane:
+    """Two equal beams of 13 um waist crossing at the origin at +-`angle` in air."""
+    grid = EnvelopeGrid.from_limits(0.1, LAMBDA, (770e-9, 830e-9), trange)
+    pulse = GaussianPulse(wavelength=LAMBDA, fwhm=60e-15, energy=1e-6)
+    beam = SpatialPulse(pulse, 13e-6)
+    plane = FieldPlane.from_pulse(
+        beam, grid, PlaneGeometry(0.0), space=space, medium=AIR
+    )
+    samples = np.asarray(plane.samples)
+    columns = round(K0 * math.sin(angle) / float(np.asarray(space.k_x)[1]))
+    cube = samples.reshape(space.n_y, space.n_x, -1, grid.n_omega)
+    both = np.roll(cube, columns, axis=1) + np.roll(cube, -columns, axis=1)
+    return dataclasses.replace(plane, samples=both.reshape(samples.shape))
+
+
+def test_crossed_beams_that_wrap_the_window_warn():
+    # Two beams at +-0.1526 rad leave an untilted n = 1.5 plate 0.98 mm thick one
+    # window period (100 um) either side: each wraps onto the other. Their mean
+    # direction is the axis, where nothing moves, and the output's edge is dark.
+    plate = LinearPlate(
+        SpatialMedium(material=1.5 + 0j), 0.981762e-3, AIR, "reflectionless"
+    )
+    narrow = FreeGrid(50e-6, 128, 80e-6, 16)
+    with pytest.warns(WindowShiftWarning, match="of the energy sideways"):
+        _, report = transport(_crossed(narrow, 0.152591), [plate])
+    notes = report.elements[0].diagnostics
+    assert notes["wrap_share_space"] < 1e-4
+    assert notes["edge_share"] < 1e-4
+    # In a window four times wider they stay inside, and nothing warns.
+    wide = FreeGrid(200e-6, 512, 80e-6, 16)
+    _, report = transport(_crossed(wide, 0.152591), [plate])
+    assert report.elements[0].diagnostics["far_share"] < 1e-12
+
+
+def test_crossed_beams_are_each_delayed_at_their_own_angle():
+    # The same two beams in a thicker plate, referenced to the axis: each is d n
+    # (1 / cos(beta) - 1) / c later, more than half the window, where their mean
+    # direction shows no delay at all. In a wider time window nothing warns.
+    space = FreeGrid(800e-6, 2048, 200e-6, 32)
+    beta = math.asin(math.sin(0.152591) / 1.5)
+    d = 3.5e-3
+    plate = LinearPlate(SpatialMedium(material=1.5 + 0j), d, AIR, "reflectionless")
+    extra = d * 1.5 * (1 / math.cos(beta) - 1) / C  # 91 fs
+    with pytest.warns(WindowDelayWarning, match="time window"):
+        transport(_crossed(space, 0.152591, 1.6 * extra), [plate])
+    _, report = transport(_crossed(space, 0.152591, 6 * extra), [plate])
+    assert report.elements[0].diagnostics["late_share"] < 1e-6
 
 
 # --------------------------------------------------------------- a branch degeneracy

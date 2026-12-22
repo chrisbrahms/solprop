@@ -47,7 +47,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from jaxtyping import Bool, Complex, Float
+from jaxtyping import Bool, Complex, Float, Inexact
 
 from solprop.constants import C
 from solprop.crystal.branches import masked_branches
@@ -140,6 +140,16 @@ class PlateTransfer:
     live : numpy.ndarray
         Where the outside medium and the plate both propagate the sample, and the
         sample is on SEP 8's mask, shape (...).
+    entrance : numpy.ndarray
+        ``T_in``, plate (s, p) amplitudes to equal-flux branch amplitudes, shape
+        (..., 2, 2).
+    delay : numpy.ndarray or None
+        ``d phi_j / d omega`` at fixed ``kappa``, s, shape (..., 2), with ``phi_j =
+        K_zj d - kappa . n_hat_perp d``: each branch's own group delay between the
+        two planes. None unless the group permittivity was given.
+    shift : numpy.ndarray or None
+        ``-d phi_j / d kappa``, m, shape (..., 2, 2), branches by (x, y): each
+        branch's own displacement in the input's window coordinates. None likewise.
     """
 
     jones: Complex[np.ndarray, "... 2 2"]
@@ -148,6 +158,80 @@ class PlateTransfer:
     middle: Complex[np.ndarray, "... 2 2"]
     axes: Float[np.ndarray, "... 2 2"]
     live: Bool[np.ndarray, "..."]
+    entrance: Inexact[np.ndarray, "... 2 2"]
+    delay: Float[np.ndarray, "... 2"] | None = None
+    shift: Float[np.ndarray, "... 2 2"] | None = None
+
+
+def _ray(
+    electric: np.ndarray,
+    wave: tuple[np.ndarray, np.ndarray, np.ndarray],
+    omega: np.ndarray,
+    displaced: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Return each branch's ray slopes and delay per depth from its group velocity.
+
+    For a lossless branch of field :math:`\mathbf e`, :math:`\mathbf h=\mathbf
+    K\times\mathbf e/\omega\mu_0`, the group velocity is the energy flux over the
+    energy density: :math:`-\partial K_z/\partial\mathbf Q=\mathbf S_\perp/S_z` and
+    :math:`\partial K_z/\partial\omega=(\varepsilon_0\mathbf e\cdot
+    \partial_\omega(\omega\varepsilon)\mathbf e+\mu_0h^2)/2S_z`, exact and with no
+    difference taken between branches.
+
+    - ``electric``: real fields, shape (..., 3, 2), any scale.
+    - ``wave``: ``Q_x``, ``Q_y`` (shape (...)) and the roots, shape (..., 2).
+    - ``displaced``: ``d(omega eps)/d(omega) e``, the shape of `electric`.
+    - Returns: ``dx/dz, dy/dz``, shape (..., 2, 2) with the branches first, and
+      ``dK_z/domega``, s/m, shape (..., 2).
+    """
+    e = np.swapaxes(electric, -1, -2)  # (..., branch, 3)
+    q_x, q_y, roots = wave
+    k = np.stack([*np.broadcast_arrays(q_x[..., None], q_y[..., None], roots)], -1)
+    # In units of eps_0: S -> (k (e.e) - e (e.k)) c^2 / omega, mu_0 h^2 -> |k x e|^2
+    # c^2 / omega^2.
+    square = np.sum(e * e, axis=-1)
+    along = np.sum(e * k, axis=-1)
+    scale = C**2 / omega[..., None]
+    flux = (k * square[..., None] - e * along[..., None]) * scale[..., None]
+    magnetic = (np.sum(k * k, axis=-1) * square - along**2) * scale / omega[..., None]
+    electric_part = np.sum(e * np.swapaxes(displaced, -1, -2), axis=-1)
+    axial = np.where(flux[..., 2] > 0.0, flux[..., 2], 1.0)
+    return flux[..., :2] / axial[..., None], (electric_part + magnetic) / (2 * axial)
+
+
+def _moves(
+    slope: np.ndarray,
+    per_depth: np.ndarray,
+    wave: np.ndarray,
+    axial_delay: np.ndarray,
+    rotation: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return each branch's delay and window displacement per unit thickness.
+
+    The derivatives of :func:`_ray` are at fixed plate-frame ``Q``; these are at fixed
+    beam-frame ``kappa``, where the beam's ``k_z``, and with it ``Q = R^T k``, moves
+    with ``omega`` and ``kappa``.
+
+    - ``wave``: the beam-frame ``k``, shape (..., 3); ``axial_delay``: ``dk_z/domega``.
+    """
+    tilt = slope @ rotation[2, :2]
+    steer = wave[..., None, :2] / wave[..., None, 2:]
+    delay = per_depth - tilt * axial_delay[..., None]
+    shift = slope @ rotation[:2, :2].T - tilt[..., None] * steer + rotation[:2, 2]
+    return delay, shift
+
+
+def _displaced(
+    electric: np.ndarray,
+    group: np.ndarray,
+    optic_axis: np.ndarray | None,
+) -> np.ndarray:
+    """Return ``d(omega eps)/d(omega) e``; an `optic_axis` marks a uniaxial `group`."""
+    if optic_axis is None:
+        return group @ electric
+    along = optic_axis[:, None] * (optic_axis @ electric)[..., None, :]
+    ordinary, extraordinary = group[..., 0, None, None], group[..., 1, None, None]
+    return ordinary * (electric - along) + extraordinary * along
 
 
 def _crystal_branches(
@@ -173,7 +257,7 @@ def _crystal_branches(
     return table.admitted, table.branches.k_z, table.branches.electric
 
 
-def plate_transfer(
+def plate_transfer(  # noqa: PLR0915 - one pass over the transfer's parts
     omega: Float[np.ndarray, "..."],
     kappa_x: Float[np.ndarray, "..."],
     kappa_y: Float[np.ndarray, "..."],
@@ -186,6 +270,7 @@ def plate_transfer(
     inside_index: Float[np.ndarray, "..."] | None = None,
     uniaxial: Float[np.ndarray, "... 2"] | None = None,
     optic_axis: Float[np.ndarray, "3"] | None = None,
+    group: tuple[np.ndarray, np.ndarray] | None = None,
     separation_margin: float = 1e-3,
     cutoff_fraction: float = 0.05,
 ) -> PlateTransfer:
@@ -221,6 +306,10 @@ def plate_transfer(
         `permittivity`, `inside_index` and `uniaxial` is given.
     optic_axis : numpy.ndarray or None
         The optic axis of a `uniaxial` plate, a unit vector in the plate frame.
+    group : tuple of numpy.ndarray or None
+        ``d(omega eps)/d(omega)`` of the plate, in the form of the permittivity given
+        (a scalar permittivity for `inside_index`), and the outside medium's group
+        index, shape (...). With them each branch's `delay` and `shift` are returned.
     separation_margin, cutoff_fraction : float
         SEP 8's mask thresholds (:func:`~solprop.crystal.branches.masked_branches`).
 
@@ -265,6 +354,7 @@ def plate_transfer(
         root = np.sqrt(np.where(live, (n_in * omega / C) ** 2 - q_x**2 - q_y**2, 1.0))
         roots = np.stack([root, root], axis=-1)
         axes = np.zeros((*omega.shape, 2, 2))
+        electric = None
     else:
         admitted, roots, electric = _crystal_branches(
             permittivity,
@@ -305,6 +395,22 @@ def plate_transfer(
     backward = (rotation @ np.swapaxes(rows, -1, -2))[..., :2, :]
     jones = backward @ middle @ forward
     dead = ~live[..., None, None]
+    delay = shift = None
+    if group is not None:
+        if electric is None:
+            slope = np.stack([q_x, q_y], axis=-1)[..., None, :] / roots[..., None]
+            assert inside_index is not None
+            # K_z^2 = eps omega^2 / c^2 - Q^2, and d(omega^2 eps) = omega (eps + D).
+            total = np.asarray(inside_index, np.float64) ** 2 + group[0]
+            per_depth = (total * omega / C**2)[..., None] / (2 * roots)
+        else:
+            moved = _displaced(electric, group[0], optic_axis)
+            slope, per_depth = _ray(electric, (q_x, q_y, roots), omega, moved)
+        delay, shift = _moves(
+            slope, per_depth, wave, wavenumber * group[1] / (C * k_z), rotation
+        )
+        delay = np.where(live[..., None], thickness * delay, 0.0)
+        shift = np.where(dead, 0.0, thickness * shift)
     return PlateTransfer(
         jones=np.where(dead, 0.0, jones),
         phase=phase,
@@ -312,6 +418,9 @@ def plate_transfer(
         middle=np.where(dead, 0.0, middle),
         axes=np.where(dead, 0.0, axes),
         live=live,
+        entrance=np.where(dead, 0.0, maps.entrance),
+        delay=delay,
+        shift=shift,
     )
 
 

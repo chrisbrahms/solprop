@@ -62,11 +62,13 @@ branch and is admitted; the Jones transfer is exact either way.
 window. The prototype has no ray (Nyquist) test like
 :class:`~solprop.coupling.FreeSpace`'s; it reports the output's share in the window's
 outer band as ``edge_share`` and refuses a share above ``edge_tolerance``. The
-periodic window wraps content moved by a whole period unseen by that share, so each
-branch's carrier delay and the displacement it leaves in the field are checked first,
-unwrapped, on the input (``late_share``, ``wrap_share_space``).
+periodic window wraps content moved by a whole period unseen by that share. The beam's
+own displacement is therefore checked first, unwrapped, on the input
+(``wrap_share_space``), and the plate warns of the energy that any plane wave's own
+delay or displacement moves by over half a window (``late_share``, ``far_share``).
 """
 
+import dataclasses
 import math
 import warnings
 from collections.abc import Callable
@@ -87,6 +89,7 @@ from solprop.coupling.elements import (
     _Extras,
     _flux,
     _index,
+    _inner_bounds,
     _measure,
     _node_content,
     _report,
@@ -102,7 +105,12 @@ from solprop.crystal.plate import (
     plate_transfer,
     tilt_rotation,
 )
-from solprop.exceptions import CouplingError, SolpropWarning, WindowDelayWarning
+from solprop.exceptions import (
+    CouplingError,
+    SolpropWarning,
+    WindowDelayWarning,
+    WindowShiftWarning,
+)
 from solprop.grid import FreeGrid, LineGrid, RadialGrid
 from solprop.spatial import SpatialMedium
 
@@ -127,8 +135,8 @@ _RANGE_FLOOR = 1e-12
 The plate has no index there, and a broad grid's spectrum holds tiny nonzero content on
 such bins; content above it is refused by the medium, by name.
 """
-_LATE_SHARE = 1e-6
-"""The share of the energy delayed by over half the time window that draws a warning.
+_MOVED_SHARE = 1e-6
+"""The share of the energy moved by over half a window, time or space, that warns.
 
 An energy and not a delay: in a spectrum's empty wings even a thin plate's delay exceeds
 the window, and a numerical background of 1e-8 of the peak, over the whole band, puts a
@@ -179,6 +187,108 @@ def _mean_kappa(
         (0.0 - np.tile(space.k_x, space.n_y)) @ energy / safe,
         (0.0 - np.repeat(space.k_y, space.n_x)) @ energy / safe,
     )
+
+
+def _time_window(state: SpatialState) -> float:
+    """Return the time window less its collar, s."""
+    collar = state.grid.t_collar
+    return float(collar.one_high - collar.one_low)
+
+
+def _half_space(space: FreeGrid) -> tuple[float, float]:
+    """Return half the spatial window less its edge band, m; a line's y is unbounded."""
+    (x_low, x_high), (y_low, y_high) = _inner_bounds(space)
+    half_y = math.inf if isinstance(space, LineGrid) else 0.5 * (y_high - y_low)
+    return 0.5 * (x_high - x_low), half_y
+
+
+@dataclass(frozen=True)
+class _Moves:
+    """The energy moved by over half a window, per branch (slow, fast) and bin.
+
+    `late` and `far` are energies, J, in time and in space; `delay` and `shift` the
+    same weighted by the signed delay, s, and the distance, m.
+    """
+
+    late: Float[np.ndarray, "2 n_band"]
+    delay: Float[np.ndarray, "2 n_band"]
+    far: Float[np.ndarray, "2 n_band"]
+    shift: Float[np.ndarray, "2 n_band"]
+
+    @classmethod
+    def none(cls, n_band: int) -> "_Moves":
+        """Return no energy moved."""
+        return cls(*(np.zeros((2, n_band)) for _ in range(4)))
+
+    def __add__(self, other: "_Moves") -> "_Moves":
+        """Return the two sets of samples together."""
+        return _Moves(
+            self.late + other.late,
+            self.delay + other.delay,
+            self.far + other.far,
+            self.shift + other.shift,
+        )
+
+
+@dataclass(frozen=True)
+class _Limits:
+    """What a pulse at the window's centre can move and stay inside.
+
+    `delay` is the delay removed from the field, s, `removed` the shift, m;
+    `half_time` and `half_space` are half the windows less their edge bands.
+    """
+
+    delay: float
+    half_time: float
+    removed: tuple[float, float]
+    half_space: tuple[float, float] = (math.inf, math.inf)
+
+    def moved(
+        self,
+        transfer: PlateTransfer,
+        optics: Complex[np.ndarray, "... 2"],
+        energy: Float[np.ndarray, "..."],
+        bins: np.ndarray,
+        n_band: int,
+    ) -> _Moves:
+        """Return the energy of some samples that their own delay or shift takes far.
+
+        Each sample is a plane wave at one frequency, and its branch moves at its own
+        group velocity: no mean over beams or colours is taken.
+
+        - ``optics``: the input field; ``energy``: each sample's, J.
+        - ``bins``: each sample's frequency index, broadcast against `energy`.
+        """
+        assert transfer.delay is not None
+        assert transfer.shift is not None
+        inside = np.einsum("...ij,...j->...i", transfer.forward, optics)
+        branches = np.abs(np.einsum("...ij,...j->...i", transfer.entrance, inside)) ** 2
+        norm = np.sum(np.abs(inside) ** 2, axis=-1)
+        share = branches / np.where(norm > 0.0, norm, 1.0)[..., None]
+        carried = share * energy[..., None]
+        delay = transfer.delay - self.delay
+        x = np.abs(transfer.shift[..., 0] - self.removed[0])
+        y = np.abs(transfer.shift[..., 1] - self.removed[1])
+        late = np.where(np.abs(delay) > self.half_time, carried, 0.0)
+        far = np.where(
+            (x > self.half_space[0]) | (y > self.half_space[1]), carried, 0.0
+        )
+        where = np.broadcast_to(bins, carried.shape[:-1]).ravel()
+
+        def per_bin(values: np.ndarray) -> np.ndarray:
+            return np.stack(
+                [
+                    np.bincount(where, values[..., j].ravel(), minlength=n_band)
+                    for j in (0, 1)
+                ]
+            )
+
+        return _Moves(
+            per_bin(late),
+            per_bin(late * delay),
+            per_bin(far),
+            per_bin(far * np.hypot(x, y)),
+        )
 
 
 def _sample_weights(state: SpatialState) -> Float[np.ndarray, "n_modes n_omega"]:
@@ -329,9 +439,11 @@ class LinearPlate:
         n_a: np.ndarray,
         inside: np.ndarray,
         rotation: np.ndarray,
+        group: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> PlateTransfer:
         """Solve the plate on samples; `inside` is a permittivity or an index."""
         common = {
+            "group": group,
             "outside_index": n_a,
             "thickness": self.thickness,
             "rotation": rotation,
@@ -508,75 +620,61 @@ class LinearPlate:
         # The axes are real, so the projection holds in either temporal convention.
         return np.einsum("cpw,pj->jcw", spectrum, axes)
 
-    def _late_share(
-        self,
-        state: SpatialState,
-        parts: Complex[np.ndarray, "2 n_modes n_omega"],
-        central: dict[str, float | np.ndarray],
-        tau: float,
-        band: np.ndarray,
-    ) -> float:
-        """Return the energy share delayed by over half the time window, and warn of it.
+    def _group(self, omega: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the plate's ``d(omega eps)/d(omega)`` and the outside group index.
 
-        The group delay less the removed `tau`, at the bin's mean ``kappa``, of every
-        bin and branch, against half the time window (less its collar): what a pulse at
-        its centre can move and stay inside. A bin's branches are matched to the
-        carrier's by their field direction, since a crystal's slow and fast branches can
-        exchange along the spectrum. Above :data:`_LATE_SHARE` it warns
-        (:class:`~solprop.exceptions.WindowDelayWarning`).
-
-        - ``band``: the bins the plate has an index for (:meth:`_solvable_band`).
-        - Returns: the share of the input's energy, in [0, 1]; zero for no field.
+        Central differences of the index models, inside the range of `omega`.
         """
-        grid = state.grid
-        weights = np.asarray(state.space.spectral_weights)
-        content = np.abs(parts) ** 2 * weights[:, None]
-        energy = np.sum(content, axis=1)
-        energy[:, ~band] = 0.0
-        total = float(np.sum(energy))
-        # The other bins together hold too little to matter.
-        bins = np.flatnonzero(np.max(energy, axis=0) > _RANGE_FLOOR * total)
-        if bins.size == 0:
-            return 0.0
-        h = _STEP
-        omega = np.asarray(grid.omega, dtype=np.float64)[bins]
-        # The steps stay inside the occupied range, which the medium covers.
-        inside = np.clip(
-            omega, np.min(omega) * (1 + 2 * h), np.max(omega) * (1 - 2 * h)
+        low, high = omega * (1 - _STEP), omega * (1 + _STEP)
+        if omega.size > 1:
+            low = np.maximum(low, np.min(omega))
+            high = np.minimum(high, np.max(omega))
+        ends = [self._inside(low), self._inside(high)]
+        if not isinstance(self.medium, CrystalMedium):
+            ends = [end**2 for end in ends]
+        shape = (-1,) + (1,) * (ends[0].ndim - 1)
+        span = high - low
+        slope = (ends[1] * high.reshape(shape) - ends[0] * low.reshape(shape)) / (
+            span.reshape(shape)
         )
-        omega = inside if bins.size > 1 else omega
-        steps = np.concatenate([omega * (1 - h), omega * (1 + h)])
-        k_x, k_y = _mean_kappa(state.space, np.sum(content, axis=0))
-        kx, ky = np.tile(k_x[bins], 2), np.tile(k_y[bins], 2)
-        n_a = np.real(self.outside.index(steps))
-        transfer = self._transfer(
-            steps, kx, ky, n_a, self._inside(steps), self._rotation()
-        )
-        phase = transfer.phase.reshape(2, bins.size, 2)
-        delays = (phase[1] - phase[0]) / (2 * h * omega)[:, None] - tau
-        directions = transfer.axes[: bins.size]
-        along = np.abs(directions[..., 0] @ eigen_axes(np.asarray(central["axes"])))
-        swapped = along[:, 0] < along[:, 1]
-        delays[swapped] = delays[swapped][:, ::-1]
-        live = np.all(transfer.live.reshape(2, bins.size), axis=0)
-        window = grid.t_collar.one_high - grid.t_collar.one_low
-        long = live[:, None] & (np.abs(delays) > 0.5 * window)
-        late = np.where(long, energy[:, bins].T, 0.0)
-        share = float(np.sum(late)) / total
-        if share > _LATE_SHARE:
-            at, branch = np.unravel_index(int(np.argmax(late)), late.shape)
+        n_low, n_high = (np.real(self.outside.index(edge)) for edge in (low, high))
+        return slope, (n_high * high - n_low * low) / span
+
+    def _warn_moves(
+        self, state: SpatialState, moves: _Moves, energy: float, omega: np.ndarray
+    ) -> dict[str, float]:
+        """Warn of energy moved by over half a window; return the two shares."""
+        if energy <= 0.0:
+            return {"late_share": 0.0, "far_share": 0.0}
+        late = float(np.sum(moves.late)) / energy
+        far = float(np.sum(moves.far)) / energy
+        if late > _MOVED_SHARE:
+            branch, at = np.unravel_index(int(np.argmax(moves.late)), moves.late.shape)
+            window = _time_window(state)
             msg = (
-                f"the plate delays {share:.3e} of the energy by more than half the "
+                f"the plate delays {late:.3e} of the energy by more than half the "
                 f"time window of {window:.3e} s; most strongly the "
                 f"{('slow', 'fast')[int(branch)]} branch at "
                 f"{2 * math.pi * C / float(omega[at]) * 1e9:.4g} nm, by "
-                f"{float(delays[at, branch]):.3e} s from the removed delay. Light "
-                "delayed past the window's end comes back in at its start: enlarge the "
-                "time window, or state the reference delay nearer the middle of the "
-                "occupied delays"
+                f"{moves.delay[branch, at] / moves.late[branch, at]:.3e} s from the "
+                "removed delay. Light delayed past the window's end comes back in at "
+                "its start: enlarge the time window, or state the reference delay "
+                "nearer the middle of the occupied delays"
             )
             warnings.warn(msg, WindowDelayWarning, stacklevel=5)
-        return share
+        if far > _MOVED_SHARE:
+            branch, at = np.unravel_index(int(np.argmax(moves.far)), moves.far.shape)
+            msg = (
+                f"the plate moves {far:.3e} of the energy sideways by more than half "
+                "the spatial window; most strongly the "
+                f"{('slow', 'fast')[int(branch)]} branch at "
+                f"{2 * math.pi * C / float(omega[at]) * 1e9:.4g} nm, by "
+                f"{moves.shift[branch, at] / moves.far[branch, at]:.3e} m on average. "
+                "Light moved past the window's edge comes back in at the other side: "
+                "enlarge the spatial window"
+            )
+            warnings.warn(msg, WindowShiftWarning, stacklevel=5)
+        return {"late_share": late, "far_share": far}
 
     def _refuse_wrap(
         self,
@@ -680,16 +778,15 @@ class LinearPlate:
             spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
         band, unranged = self._solvable_band(spectrum, weights, state)
         parts = self._branch_parts(state, central)
-        wrap = {
-            "late_share": self._late_share(state, parts, central, tau, band),
-            "wrap_share_space": self._refuse_wrap(state, parts, (shift_x, shift_y)),
-        }
+        wrap = {"wrap_share_space": self._refuse_wrap(state, parts, (shift_x, shift_y))}
         omega = np.asarray(grid.omega)[band]
         n_a = np.real(self.outside.index(omega))
         affine = np.exp(-1j * (phi + omega * tau))
+        limits = _Limits(tau, 0.5 * _time_window(state), (shift_x, shift_y))
         diagnostics: dict[str, float] = {}
         if isinstance(state.space, FreeGrid):
-            out, lost, dead, diagnostics = self._cartesian(
+            limits = dataclasses.replace(limits, half_space=_half_space(state.space))
+            out, lost, dead, moves, diagnostics = self._cartesian(
                 state.space,
                 spectrum,
                 weights,
@@ -698,11 +795,11 @@ class LinearPlate:
                 n_a,
                 rotation,
                 affine,
-                (shift_x, shift_y),
+                limits,
                 np.asarray(central["translation"]),
             )
         else:
-            out, lost, dead, diagnostics = self._radial(
+            out, lost, dead, moves, diagnostics = self._radial(
                 state.space,
                 spectrum,
                 weights,
@@ -712,7 +809,10 @@ class LinearPlate:
                 self._inside(omega),
                 central,
                 affine,
+                limits,
             )
+        energy = float(np.sum(weights[:, None, :] * np.abs(spectrum) ** 2))
+        wrap |= self._warn_moves(state, moves, energy, omega)
         held = state.held
         if self.displacement == "origin":
             held = (held[0] + shift_x, held[1] + shift_y)
@@ -775,9 +875,9 @@ class LinearPlate:
         n_a: np.ndarray,
         rotation: np.ndarray,
         affine: np.ndarray,
-        shift: tuple[float, float],
+        limits: _Limits,
         translation: np.ndarray,
-    ) -> tuple[np.ndarray, float, float, dict[str, float]]:
+    ) -> tuple[np.ndarray, float, float, _Moves, dict[str, float]]:
         """Apply the exact per-sample transfer on the occupied samples.
 
         ``J exp(-i kappa . n_hat_perp d)``: `translation` is ``d n_hat`` in the beam
@@ -788,7 +888,8 @@ class LinearPlate:
         largest sample's (exactly zero samples are never solved); the others are
         set to zero and their energy reported as removed.
 
-        - Returns: the spectrum, the Fresnel loss, the removed energy, diagnostics.
+        - Returns: the spectrum, the Fresnel loss, the removed energy, the energy moved
+          far, diagnostics.
         """
         kappa_x = 0.0 - np.tile(space.k_x, space.n_y)
         kappa_y = 0.0 - np.repeat(space.k_y, space.n_x)
@@ -799,17 +900,27 @@ class LinearPlate:
         columns, bins = np.nonzero(keep)
         used_bins = np.unique(bins)
         inside_used = self._inside(omega[used_bins])
+        group_used, outer_used = (
+            self._group(omega[used_bins]) if used_bins.size else (inside_used, n_a[:0])
+        )
+        shift = limits.removed
         position = np.full(omega.size, -1)
         position[used_bins] = np.arange(used_bins.size)
         result = np.zeros_like(optics_all)
         lost = 0.0
 
-        def solve(rows: slice) -> tuple[float, float]:
-            """Solve some samples; return their Fresnel loss and removed energy."""
+        def solve(rows: slice) -> tuple[float, float, _Moves]:
+            """Solve some samples; return their loss, removed and moved energy."""
             c, w = columns[rows], bins[rows]
             kx, ky = kappa_x[c], kappa_y[c]
             transfer = self._transfer(
-                omega[w], kx, ky, n_a[w], inside_used[position[w]], rotation
+                omega[w],
+                kx,
+                ky,
+                n_a[w],
+                inside_used[position[w]],
+                rotation,
+                (group_used[position[w]], outer_used[position[w]]),
             )
             linear = np.exp(
                 1j
@@ -829,10 +940,14 @@ class LinearPlate:
                     norm > 0, 1.0 - np.sum(np.abs(kept) ** 2, -1) / safe, 0.0
                 )
                 reflected = float(np.sum((share * energy[c, w])[transfer.live]))
-            return reflected, unsolved
+            moved = limits.moved(transfer, optics, energy[c, w], w, omega.size)
+            return reflected, unsolved, moved
 
+        moves = _Moves.none(omega.size)
         if columns.size:
             parts = _solve_blocks(columns.size, 1, solve)
+            for part in parts:
+                moves = moves + part[2]
             lost = math.fsum(part[0] for part in parts)
             dead += math.fsum(part[1] for part in parts)
         out = np.zeros_like(spectrum)
@@ -841,9 +956,9 @@ class LinearPlate:
             "solved_samples": float(columns.size),
             "solved_share": float(columns.size / max(keep.size, 1)),
         }
-        return out, lost, dead, diagnostics
+        return out, lost, dead, moves, diagnostics
 
-    def _radial(  # noqa: PLR0917 - the approximation, its estimate
+    def _radial(  # noqa: PLR0915, PLR0917 - the approximation, its estimate
         self,
         space: RadialGrid,
         spectrum: np.ndarray,
@@ -854,15 +969,17 @@ class LinearPlate:
         inside: np.ndarray,
         central: dict[str, float | np.ndarray],
         affine: np.ndarray,
-    ) -> tuple[np.ndarray, float, float, dict[str, float]]:
-        """Apply approximation C; return spectrum, loss, removed energy, notes."""
+        limits: _Limits,
+    ) -> tuple[np.ndarray, float, float, _Moves, dict[str, float]]:
+        """Apply approximation C; return spectrum, loss, removed and moved energy."""
         axes = eigen_axes(np.asarray(central["axes"]))
         count = int(self.azimuths)
         phis = 2 * np.pi * np.arange(count) / count
         rings = np.asarray(space.k_r)
         out = np.zeros_like(spectrum)
+        group, outer = self._group(omega)
 
-        def solve(cols: slice) -> tuple[float, float, float, float, float]:
+        def solve(cols: slice) -> tuple[tuple[float, ...], _Moves]:
             """Solve some rings; return their loss, removed energy and sums."""
             kr = rings[cols, None, None]
             kx = kr * np.cos(phis)[None, :, None]
@@ -874,6 +991,7 @@ class LinearPlate:
                 n_a[None, None, :],
                 inside[None, None, ...],
                 np.eye(3),
+                (group[None, None, ...], outer[None, None, :]),
             )
             jones = transfer.jones  # (nr, M, n_band, 2, 2)
             eigen = np.einsum("ia,rmwij,jb->rmwab", axes, jones, axes)
@@ -907,12 +1025,23 @@ class LinearPlate:
             if self.face == "fresnel":
                 kept = np.einsum("rwij,rjw->rwi", approx, optics)
                 lost = float(np.sum(energy_w * (power - np.sum(np.abs(kept) ** 2, -1))))
-            return lost, dead, error_sq, norm_sq, kappa_sq
+            field_in = np.swapaxes(optics, 1, 2)[:, None]  # (nr, 1, n_band, 2)
+            moved = limits.moved(
+                transfer,
+                field_in,
+                (energy_w * power)[:, None] / count,
+                np.arange(omega.size),
+                omega.size,
+            )
+            return (lost, dead, error_sq, norm_sq, kappa_sq), moved
 
         parts = _solve_blocks(rings.size, omega.size * count, solve)
         lost, dead, error_sq, norm_sq, kappa_sq = (
-            math.fsum(column) for column in zip(*parts, strict=True)
+            math.fsum(column) for column in zip(*(p[0] for p in parts), strict=True)
         )
+        moves = _Moves.none(omega.size)
+        for part in parts:
+            moves = moves + part[1]
         estimate = math.sqrt(error_sq / norm_sq) if norm_sq > 0 else 0.0
         rms_kappa = math.sqrt(kappa_sq / norm_sq / 2) if norm_sq > 0 else 0.0
         walk = [
@@ -936,4 +1065,4 @@ class LinearPlate:
             "walkoff_over_radius_fast": walk[1],
             "radial_axis_angle": float(math.atan2(axes[1, 0], axes[0, 0])),
         }
-        return out, lost, dead, diagnostics
+        return out, lost, dead, moves, diagnostics

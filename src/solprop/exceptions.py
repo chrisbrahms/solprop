@@ -73,6 +73,7 @@ __all__ = [
     "ToolsError",
     "TranslationError",
     "WindowDelayWarning",
+    "WindowShiftWarning",
 ]
 
 
@@ -578,6 +579,16 @@ class WindowDelayWarning(SolpropWarning):
     periodic, so light delayed past its end comes back in at its start, at a wrong time.
     A pulse at the window's centre leaves it after half its length; one placed off the
     centre can move further and stay inside, or less and leave (SEP 62 section 4.7).
+    """
+
+
+class WindowShiftWarning(SolpropWarning):
+    """An element moves part of the light sideways by more than half the window.
+
+    The spatial counterpart of :class:`WindowDelayWarning`, issued by
+    :class:`~solprop.coupling.LinearPlate` for more than 1e-6 of the energy. Each plane
+    wave is taken at its own displacement, so beams that cross in the plate are each
+    seen, where their mean direction would show no motion (SEP 62 section 4.7).
     """
 
 
