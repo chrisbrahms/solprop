@@ -602,21 +602,23 @@ def _polarised_density(
     return density, np.abs(along) ** 2 / np.where(square > 0, square, 1.0)
 
 
-def _vector_factor(
-    state: SpatialState,
-    columns: slice,
-    admittance: Float[np.ndarray, "n_chunk n_omega"],
-) -> Float[np.ndarray, "n_chunk n_omega"]:
-    r"""Return ``|E_z|^2`` per unit p density, ``tan^2(theta)`` (SEP 62 section 4.2).
+def _flux_weights(
+    state: SpatialState, flux: SpatialFlux, columns: slice
+) -> tuple[Float[np.ndarray, "n_chunk n_omega"], Float[np.ndarray, "n_chunk n_omega"]]:
+    r"""Return the axial flux per ``|E_perp|^2`` of an s and of a p wave.
 
-    ``E_z = -(q . E_perp) / k_z`` for a plane wave that is transverse to its wave
-    vector; zero off the propagating samples.
-
-    - ``admittance``: the real part of the columns' admittance, ``c k_z / omega``.
+    In units of ``eps0 c``: ``Y = Re(c k_z / omega)`` for the part across ``q``, and
+    ``Y (1 + q^2 / |k_z|^2)`` for the part along it, whose plane wave also holds
+    ``E_z = -(q . E_perp) / k_z`` (SEP 62 section 4.2). ``k_z`` is complex in an
+    absorbing medium, where the two are not ``n cos(theta)`` and ``n / cos(theta)``.
+    Both are zero off the propagating samples of a lossless one.
     """
-    k_z = admittance * state.grid.omega / C
-    inverse = np.divide(1.0, k_z, out=np.zeros_like(k_z), where=admittance > 0)
-    return _transverse_squares(state.space)[columns, None] * inverse**2
+    admittance = flux.admittance(columns)
+    across = np.real(admittance)
+    size = np.abs(admittance) * state.grid.omega / C
+    inverse = np.divide(1.0, size, out=np.zeros_like(size), where=across > 0)
+    square = _transverse_squares(state.space)[columns, None]
+    return across, across * (1.0 + square * inverse**2)
 
 
 def _sample_energy(
@@ -633,13 +635,13 @@ def _sample_energy(
     weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)
     out = np.empty((state.space.n_columns, grid.n_omega))
     for columns in flux.chunks():
-        admittance = np.real(flux.admittance(columns))
-        density, along = _polarised_density(state, spectrum, columns)
+        across, along = _flux_weights(state, flux, columns)
+        density, radial = _polarised_density(state, spectrum, columns)
         out[columns] = (
             flux.energy_scale
             * state.space.spectral_weights[columns, None]
-            * (weights * admittance)
-            * (density + _vector_factor(state, columns, admittance) * along)
+            * weights
+            * (across * density + (along - across) * radial)
         )
     return out
 
@@ -688,9 +690,9 @@ def _reference_content(state: SpatialState, flux: SpatialFlux) -> _Reference:
     r"""Compare the local reference measure :math:`U_0` with the vector flux.
 
     :math:`U_0` weighs each column with :math:`Y_0=\operatorname{Re}n\,\varepsilon_0c`
-    in place of the axial admittance; the obliquity of a propagating column is the
-    admittance over the index, :math:`\cos\theta`, and its flux over its content is
-    :math:`\cos\theta` for an s wave and :math:`1/\cos\theta` for a p wave. The two
+    in place of the weights of :func:`_flux_weights`; in a lossless medium a
+    propagating column's flux over its content is :math:`\cos\theta` for an s wave and
+    :math:`1/\cos\theta` for a p wave. The two
     differences have opposite signs, and are added in magnitude: their sum would vanish
     to second order in the angle for a circular wave or a radial ring, and certify a
     steep one.
@@ -701,15 +703,13 @@ def _reference_content(state: SpatialState, flux: SpatialFlux) -> _Reference:
     total = evanescent = defect = 0.0
     for columns in flux.chunks():
         scale = flux.energy_scale * state.space.spectral_weights[columns, None]
-        density, along = _polarised_density(state, state.spectrum, columns)
-        admittance = np.real(flux.admittance(columns))
-        factor = 1.0 + _vector_factor(state, columns, admittance)
-        across = np.maximum(density - along, 0.0)
+        density, radial = _polarised_density(state, state.spectrum, columns)
+        across, along = _flux_weights(state, flux, columns)
         content = (scale * weights * index) * density
-        s_part = np.abs(admittance - index) * across
-        p_part = np.abs(admittance * factor - index) * along
+        s_part = np.abs(across - index) * np.maximum(density - radial, 0.0)
+        p_part = np.abs(along - index) * radial
         total += float(np.sum(content))
-        evanescent += float(np.sum(content[admittance <= 0]))
+        evanescent += float(np.sum(content[across <= 0]))
         defect += float(np.sum((scale * weights) * (s_part + p_part)))
     return _Reference(total, evanescent, defect)
 
@@ -2099,10 +2099,11 @@ def _flux_frame(
 ) -> Complex[np.ndarray, "n_modes 2 n_omega"]:
     r"""Apply :math:`S(q)`, or its inverse, to every sample of a Cartesian spectrum.
 
-    :math:`S=\hat q\hat q^T/\sqrt{\cos\theta}+\sqrt{\cos\theta}\,\hat s\hat s^T`
-    turns the transverse field of a plane wave into amplitudes whose squares are its
-    vector flux (SEP 62 section 4.2). It is 1 on the axis, and is taken as 1 for an
-    evanescent column, which carries no flux.
+    :math:`S=\sqrt{Y_p/n}\,\hat q\hat q^T+\sqrt{Y_s/n}\,\hat s\hat s^T`, with the
+    weights of :func:`_flux_weights`, turns the transverse field of a plane wave into
+    amplitudes whose squares are its vector flux (SEP 62 section 4.2). In a lossless
+    medium the ratios are :math:`1/\cos\theta` and :math:`\cos\theta`. It is 1 on
+    the axis, and is taken as 1 for an evanescent column, which carries no flux.
     """
     space = cast("FreeGrid", state.space)
     flux = _flux(state)
@@ -2113,11 +2114,14 @@ def _flux_frame(
     unit = np.stack([k_x / safe, k_y / safe], axis=1)  # q_hat to a sign; 0 on the axis
     out = np.empty_like(spectrum)
     for columns in flux.chunks():
-        admittance = np.real(flux.admittance(columns))
-        root = np.ones_like(admittance)
-        np.divide(admittance, index, out=root, where=(admittance > 0) & (index > 0))
-        root = np.sqrt(root)
-        across, along = (1.0 / root, root) if inverse else (root, 1.0 / root)
+        across, along = _flux_weights(state, flux, columns)
+        live = (across > 0) & (index > 0)
+        across, along = (
+            np.sqrt(np.divide(weight, index, out=np.ones_like(weight), where=live))
+            for weight in (across, along)
+        )
+        if inverse:
+            across, along = 1.0 / across, 1.0 / along
         field, q_hat = spectrum[columns], unit[columns, :, None]
         radial = np.sum(q_hat * field, axis=1)
         out[columns] = (

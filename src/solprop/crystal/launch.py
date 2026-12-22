@@ -134,8 +134,9 @@ class ExternalBeam:
     tilt_model : str
         "frame" (default): the beam built in its own frame, its waist normal to
         its axis, mapped exactly per plane wave with the Jacobian
-        ``k'_z / k_z``; Gaussian beams (``m = 1``) only. "screen": the waist given
-        in the face plane, tilted by the paraxial screen
+        ``k'_z / k_z``; Gaussian beams (``m = 1``) only. "screen": the same
+        profile, its waist normal to the axis too, read on the face plane and tilted by
+        the paraxial screen
         ``exp(-i n omega / c (x sin(theta_x) + y sin(theta_y)))``; for a
         super-Gaussian only, and refused where its field error exceeds the run's
         launch budget.

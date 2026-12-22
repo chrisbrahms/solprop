@@ -29,7 +29,9 @@ from solprop.coupling.elements import (
     _apply_screen,
     _centroid,
     _delay_crossing,
+    _flux,
     _inner_bounds,
+    _sample_energy,
     _spatial_crossing,
 )
 from solprop.exceptions import CouplingError
@@ -765,11 +767,12 @@ def test_a_delay_counts_what_passes_the_period_apart_from_the_collar():
 # --------------------------------------- SEP 62 section 4.2: V27 and V28
 
 
-def _one_bin(space, grid, field) -> SpatialState:
-    """Return a state in vacuum with `field`, (n_columns, 2), on the carrier's bin."""
+def _one_bin(space, grid, field, medium=None) -> SpatialState:
+    """Return a state with `field`, (n_columns, 2), on the carrier's bin."""
     spectrum = np.zeros((space.n_columns, 2, grid.n_omega), complex)
     spectrum[:, :, int(np.argmin(np.abs(grid.omega - grid.omega0)))] = field
-    return SpatialState(grid, space, spectrum, SpatialMedium())
+    medium = SpatialMedium() if medium is None else medium
+    return SpatialState(grid, space, spectrum, medium)
 
 
 def _wave_number(grid) -> float:
@@ -923,6 +926,46 @@ def test_a_lossless_mirror_keeps_the_vector_flux(space, s_axis, grid: EnvelopeGr
     for r_p, r_s in ((1.0, 1j), (1.0, 1.0), (1.0, -1.0)):
         report = Mirror(r_p, r_s, (0, 0, 1), outgoing, s_axis).apply(state).report
         assert report.energy_out == pytest.approx(report.energy_in, rel=1e-13)
+
+
+def _poynting(space, grid, field, index) -> np.ndarray:
+    """Return Re(E x H*)_z of each column's plane wave, from k and k x E, unscaled."""
+    k = _wave_number(grid)
+    q_x, q_y = np.tile(space.k_x, space.n_y), np.repeat(space.k_y, space.n_x)
+    # The stored spectrum is a conjugate on k = -q: its samples are the optics ones.
+    q_x, q_y, e = -q_x, -q_y, np.conj(field)
+    k_z = np.sqrt((index * k) ** 2 - q_x**2 - q_y**2 + 0j)
+    e_z = -(q_x * e[:, 0] + q_y * e[:, 1]) / k_z
+    h_x, h_y = q_y * e_z - k_z * e[:, 1], k_z * e[:, 0] - q_x * e_z
+    return np.real(e[:, 0] * np.conj(h_y) - e[:, 1] * np.conj(h_x)) / k
+
+
+@pytest.mark.parametrize("space", V28_SPACES)
+def test_the_vector_flux_in_an_absorbing_medium(space, grid: EnvelopeGrid):
+    # k_z is complex: the p weight is Re(k_z) (1 + q^2 / |k_z|^2), and S has no
+    # reciprocal cosines. With them a swap at q = k_0 in n = 1.5 + 0.5i gains 12 %.
+    index = 1.5 + 0.5j
+    medium = SpatialMedium(material=index)
+    rng = np.random.default_rng(4)
+    vacuum = _random_columns(space, grid, rng, reach=2.0)
+    carrier = int(np.argmin(np.abs(grid.omega - grid.omega0)))
+    state = _one_bin(space, grid, vacuum.spectrum[:, :, carrier], medium)
+
+    def energies(plane):
+        return _sample_energy(plane, _flux(plane))[:, carrier]
+
+    direct = _poynting(space, grid, state.spectrum[:, :, carrier], index)
+    got = energies(state)
+    np.testing.assert_allclose(
+        got / np.sum(got), direct / np.sum(direct), rtol=1e-10, atol=1e-18
+    )
+    turn = PolarisationTransform(np.array([[0.0, 1.0], [1.0, 0.0]]))
+    np.testing.assert_allclose(energies(turn.apply(state).state), got, rtol=1e-12)
+    raw = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))
+    unitary = PolarisationTransform(np.linalg.qr(raw)[0]).apply(state)
+    np.testing.assert_allclose(energies(unitary.state), got, rtol=1e-12)
+    mirror = Mirror(1.0, 1j, (0, 0, 1), (1, 0, 0), (0, 1, 0)).apply(state).report
+    assert mirror.energy_out == pytest.approx(mirror.energy_in, rel=1e-13)
 
 
 def test_a_perfect_conductor_acts_as_before_but_on_the_nyquist_column(

@@ -371,7 +371,7 @@ def test_second_harmonic_driven_through_e_z_alone():
     ("theta", "measured"), [(math.radians(3.0), 4.4e-4), (math.atan(1.66), 1.4e-2)]
 )
 def test_screen_model_error_against_the_exact_tilted_beam(theta, measured):
-    # V21, option B: the paraxial screen on the footprint waist w / cos(theta)
+    # V21, option B: the paraxial screen on the footprint, longer by 1 / cos(theta),
     # against the same exact field. Its error is first order in the tilt, about
     # 0.7 theta / (k w) at small angles (1.5e-4 at 1 deg, 4.4e-4 at 3 deg, 1.4e-2
     # at Brewster's angle for w = 10 um when written; a third of that at 30 um).
@@ -381,7 +381,7 @@ def test_screen_model_error_against_the_exact_tilted_beam(theta, measured):
     index = outside_index(AIR, GRID)
     carrier = int(np.argmin(np.abs(np.asarray(GRID.omega) - 2 * math.pi * C / 800e-9)))
     member = CrystalLaunch.external(
-        SpatialPulse(_pulse(), waist / math.cos(theta)),
+        SpatialPulse(_pulse(), waist),
         angle=(theta, 0.0),
         polarisation="s",
         outside=AIR,
@@ -462,11 +462,12 @@ def _exact_super_gaussian(space, m, waist, theta, polarisation, wavenumber):
         profile = np.exp(-((np.abs(x) / waist) ** (2 * m)))
         shape = np.cos(np.outer(across, x)) @ profile * step
     else:
-        # A round footprint: the beam is wider in y, by 1 / cos(theta).
         radius = np.linspace(0, 3 * waist, 1201)
         profile = np.exp(-((radius / waist) ** (2 * m))) * radius
-        kappa = np.hypot(across, q_y / math.cos(theta))
-        shape = j0(np.outer(kappa, radius)) @ profile * (radius[1] - radius[0])
+        kappa = np.hypot(across, q_y)
+        step = radius[1] - radius[0]
+        # The trapezoidal rule's end correction at r = 0, where the integrand is r.
+        shape = j0(np.outer(kappa, radius)) @ profile * step + step**2 / 12
     amplitude = shape * along / k_z
     if polarisation == "s":
         lab = np.stack([0 * across, 1 + 0 * across, -q_y / along], axis=0)
@@ -490,7 +491,7 @@ def test_the_screen_error_is_its_distance_from_the_exact_beam(m, polarisation, k
     index = outside_index(AIR, GRID)
     omega = np.asarray(GRID.omega)
     carrier = int(np.argmin(np.abs(omega - 2 * math.pi * C / 800e-9)))
-    member = _screen_member(m, waist / math.cos(theta), theta, polarisation)
+    member = _screen_member(m, waist, theta, polarisation)
     b = outside_amplitudes(member, GRID, space, index)[:, :, carrier]
     trial = sp_to_transverse(
         outside_amplitudes(member, GRID, space, index), index, GRID, space
@@ -515,10 +516,40 @@ def test_the_screen_error_is_its_distance_from_the_exact_beam(m, polarisation, k
     bins = np.sum(power, axis=(0, 1))
     longest = np.min(omega[(bins > 1e-6 * bins.max()) & (omega > 0)])
     estimate = screen_error(member, GRID, space, index) * longest / omega[carrier]
-    if kind == "line":
-        assert measured == pytest.approx(estimate, rel=0.03)
-    else:
-        assert 0.9 * estimate < measured < 1.01 * estimate
+    assert measured == pytest.approx(estimate, rel=0.01)
+
+
+@pytest.mark.parametrize("angle", [(0.3, 0.0), (0.0, 0.3), (0.2, -0.25)])
+def test_the_screen_stretches_the_footprint_in_the_plane_of_incidence_only(angle):
+    # A beam round about its own axis: on the face its rms width is longer by
+    # 1 / cos(theta) along the plane of incidence, and its own across it.
+    waist = 20e-6
+    space = FreeGrid(80e-6, 192, 80e-6, 192)
+    member = CrystalLaunch.external(
+        SpatialPulse(_pulse(), waist, m=2),
+        angle=angle,
+        polarisation="s",
+        outside=AIR,
+        model="reflectionless",
+        tilt_model="screen",
+    ).members[0]
+    index = outside_index(AIR, GRID)
+    b = outside_amplitudes(member, GRID, space, index)
+    carrier = int(np.argmin(np.abs(np.asarray(GRID.omega) - 2 * math.pi * C / 800e-9)))
+    field = sp_to_transverse(b, index, GRID, space)[:, :, carrier]
+    nodes = np.fft.ifft2(field.reshape(192, 192, 2), axes=(0, 1))
+    power = np.sum(np.abs(nodes) ** 2, axis=2)
+    x, y = np.meshgrid(np.asarray(space.x), np.asarray(space.y))
+    sines = np.sin(angle)
+    size = float(np.hypot(*sines))
+    along = (x * sines[0] + y * sines[1]) / size
+    across = (x * sines[1] - y * sines[0]) / size
+    widths = [math.sqrt(np.sum(power * u**2) / np.sum(power)) for u in (along, across)]
+    assert widths[0] / widths[1] == pytest.approx(1 / math.sqrt(1 - size**2), rel=1e-3)
+    radius = np.linspace(0, 2 * waist, 4001)
+    weight = np.exp(-2 * (radius / waist) ** 4) * radius
+    own = math.sqrt(np.sum(weight * radius**2) / np.sum(weight) / 2)
+    assert widths[1] == pytest.approx(own, rel=1e-3)
 
 
 def test_the_screen_is_refused_above_the_launch_budget():

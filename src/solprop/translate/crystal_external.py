@@ -32,16 +32,17 @@ transverse field in the beam frame, ``E' = (J_1, J_2, -(kappa' . J) / k'_z)``, t
 to the laboratory. A plane wave going backwards in the beam frame (``k'_z <= 0``) is
 not part of the beam and is left at zero.
 
-**The "screen" model** (option B). The beam built untilted in the outside medium by
-:meth:`~solprop.pulses.SpatialPulse.build`, its waist read in the face plane, given the
-laboratory transverse polarisation of the central ray's ``s`` or ``q_hat``, and tilted
-by the screen ``exp(-i n_a omega / c (x sin(theta_x) + y sin(theta_y)))`` on the
-nodes, as :class:`~solprop.pulses.SpatialPulse` tilts; then read as a transverse field
+**The "screen" model** (option B). The beam's profile, its waist normal to its axis as
+in the "frame" model, read on the face plane: the node ``(x, y)`` lies at the distance
+``sqrt(x^2 + y^2 - (u_x x + u_y y)^2)`` from the axis, so the footprint is longer by
+``1 / cos(theta)`` in the plane of incidence only. It is given the laboratory transverse
+polarisation of the central ray's ``s`` or ``q_hat``, and tilted by the screen
+``exp(-i n_a omega / c (x sin(theta_x) + y sin(theta_y)))`` on the nodes, as
+:class:`~solprop.pulses.SpatialPulse` tilts; then read as a transverse field
 (:func:`~solprop.translate.crystal_face.transverse_to_sp`). Its error is
 :func:`screen_error`, which the launch judges against its budget.
 """
 
-import dataclasses
 import math
 from typing import cast
 
@@ -54,7 +55,7 @@ from solprop.crystal.face import sp_frame
 from solprop.crystal.launch import ExternalBeam, LaunchMember
 from solprop.exceptions import TranslationError
 from solprop.grid import FreeGrid, LineGrid, PlaneWaveGrid, TimeGrid
-from solprop.pulses import SpatialPulse
+from solprop.pulses import Pulse, SpatialPulse
 from solprop.translate.crystal import crystal_columns
 from solprop.translate.crystal_face import transverse_to_sp
 
@@ -190,6 +191,7 @@ def _temporal_spectrum(
     """Return the member's temporal spectrum, kernel convention, any scale."""
     beam = member.beam
     temporal = beam.temporal if isinstance(beam, SpatialPulse) else beam
+    temporal = cast("Pulse", temporal)
     return np.asarray(temporal.build(grid), dtype=np.complex128)[0, 0]
 
 
@@ -305,11 +307,8 @@ def screen_error(
     To first order in ``1 / (k w)``, and with both fields scaled to the same vector
     flux, :math:`\epsilon_B=c_m\tan\theta/(kw)` (SEP 62 section 6.4): the screen
     leaves out the beam's propagation across its tilted footprint and the turned
-    longitudinal field. ``w`` is the waist normal to the axis in the plane of incidence,
-    the footprint's times ``cos(theta)``, and ``k`` that of the longest wavelength the
-    pulse occupies (:data:`_OCCUPIED_BIN`). On a Cartesian grid a round footprint is a
-    beam wider across the plane of incidence than in it, and the value is an upper
-    estimate.
+    longitudinal field. ``w`` is the beam's own waist, and ``k`` that of the longest
+    wavelength the pulse occupies (:data:`_OCCUPIED_BIN`).
 
     Parameters
     ----------
@@ -349,7 +348,7 @@ def screen_error(
     omega = np.asarray(grid.omega, dtype=np.float64)
     occupied = (power > _OCCUPIED_BIN * np.max(power)) & (omega > 0.0)
     wavenumber = float(np.min((index * omega)[occupied])) / C
-    return math.sqrt(square) * tangent / (wavenumber * beam.waist * cosine)
+    return math.sqrt(square) * tangent / (wavenumber * beam.waist)
 
 
 def _displacement(beam: object) -> tuple[float, float]:
@@ -363,7 +362,7 @@ def _screen_amplitudes(
     space: FreeGrid,
     index: Float[np.ndarray, " n_omega"],
 ) -> Complex[np.ndarray, "n_modes 2 n_omega"]:
-    """Return the "screen" model's ``(b_s, b_p)``: SpatialPulse's paraxial tilt."""
+    """Return the "screen" model's ``(b_s, b_p)``: a paraxial tilt on the footprint."""
     external = cast("ExternalBeam", member.external)
     beam = cast("SpatialPulse", member.beam)
     jones_optics, s_central, p_central = central_polarisation(external)
@@ -374,22 +373,19 @@ def _screen_amplitudes(
         axes = beam_axes(external.angle)
         transverse = (jones_optics[0] * axes[0] + jones_optics[1] * axes[1])[:2]
     jones = fourier.to_internal(np.asarray(transverse, dtype=np.complex128))
-    centred = dataclasses.replace(beam, displacement=(0.0, 0.0))
-    scalar = centred.build(grid, space, medium=external.outside)
-    field = scalar * jones[None, :, None]
     omega = np.asarray(grid.omega, dtype=np.float64)
     wavenumber = index * np.where(omega > 0.0, omega, 0.0) / C
-    cube = field.reshape(space.n_y, space.n_x, *field.shape[1:])
-    nodes = np.fft.ifft2(cube, axes=(0, 1))
-    projection = np.asarray(space.x)[None, :] * math.sin(
-        external.angle[0]
-    ) + np.asarray(space.y)[:, None] * math.sin(external.angle[1])
+    x, y = np.asarray(space.x)[None, :], np.asarray(space.y)[:, None]
+    projection = x * math.sin(external.angle[0]) + y * math.sin(external.angle[1])
+    # The squared distance of a node from the beam's axis, whose direction cosines in
+    # the face plane are the two sines.
+    square = np.maximum(x**2 + y**2 - projection**2, 0.0)
+    profile = np.exp(-((square / beam.waist**2) ** beam.m))
     # Kernel convention: a beam towards +x carries exp(-i k x sin(theta)) on the nodes.
     screen = np.exp(-1j * projection[:, :, None] * wavenumber[None, None, :])
-    cube = np.fft.fft2(nodes * screen[:, :, None, :], axes=(0, 1))
-    tilted = (
-        cube.reshape(field.shape)
-        * _displacement_phase(space, beam.displacement)[:, None, None]
-    )
+    cube = np.fft.fft2(profile[:, :, None] * screen, axes=(0, 1))
+    scalar = cube.reshape(-1, grid.n_omega) * _temporal_spectrum(member, grid)
+    scalar = scalar * _displacement_phase(space, beam.displacement)[:, None]
+    tilted = scalar[:, None, :] * jones[None, :, None]
     amplitudes, _ = transverse_to_sp(tilted, index, grid, space)
     return amplitudes
