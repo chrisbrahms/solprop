@@ -794,6 +794,40 @@ def test_a_one_period_differential_delay_is_refused():
     assert report.elements[0].diagnostics["wrap_share_time"] < 1e-4
 
 
+def _delayed_x(plane: FieldPlane, delay: float) -> FieldPlane:
+    """Return the plane with its x component delayed by `delay` s."""
+    samples = np.array(plane.samples)
+    samples[:, 0, :] *= np.exp(1j * np.asarray(plane.grid.omega) * delay)
+    return dataclasses.replace(plane, samples=samples)
+
+
+def test_an_over_correcting_plate_is_admitted():
+    # Section 4.7: the wrap test refuses by where content lands, not by how far it
+    # moves. An x pulse left late by an earlier stage, +130 fs in a window of
+    # +-200 fs, is moved by calcite's fast (e, x) branch 230 fs ahead of the slow
+    # (o, y) reference, past the y pulse to -100 fs: admitted, at the closed form.
+    space = FreeGrid(200e-6, 16, 200e-6, 16)
+    split = _group_index(CALCITE_O, OMEGA) - _group_index(CALCITE_E, OMEGA)
+    d = C * 230e-15 / split
+    plate = LinearPlate(
+        CRYSTALS["calcite"], d, AIR, "reflectionless", orientation=_in_face(0.0)
+    )
+    late = _delayed_x(_wide_plane(space), 130e-15)
+    assert _time_centroid(late, 0) == pytest.approx(130e-15, rel=1e-9)
+    out, report = transport(late, [plate])
+    expected = 130e-15 - d * split / C
+    # The centroid is the spectrum-weighted group delay (see the one-period case).
+    assert _time_centroid(out, 0) - _time_centroid(out, 1) == pytest.approx(
+        expected, rel=2e-4
+    )
+    assert _time_centroid(out, 0) < _time_centroid(out, 1)
+    assert report.elements[0].diagnostics["wrap_share_time"] < 1e-4
+    # The same move from -130 fs lands at -360 fs, outside the window: refused.
+    early = _delayed_x(_wide_plane(space), -130e-15)
+    with pytest.raises(CouplingError, match="delays"):
+        transport(early, [plate])
+
+
 def test_a_stated_delay_a_period_from_the_plate_is_refused():
     # An isotropic plate whose stated reference delay is one period short of its own:
     # the pulse moves one period later and wraps onto itself.
