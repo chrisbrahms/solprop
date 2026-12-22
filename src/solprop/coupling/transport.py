@@ -53,6 +53,7 @@ from solprop.coupling.elements import (
     _beam_offset,
     _lens_label,
     _vector,
+    _vector_energy,
 )
 from solprop.coupling.plane import (
     Calibration,
@@ -67,7 +68,7 @@ from solprop.fourier import spectrum_to_internal, spectrum_to_optics
 from solprop.grid import RadialGrid, TimeGrid
 from solprop.linear import Frame, frame_origin
 from solprop.optics import TransferFunction
-from solprop.spatial import FluxSide, SpatialFlux, SpatialMedium, spatial_energy
+from solprop.spatial import FluxSide, SpatialFlux, SpatialMedium
 
 __all__ = ["TransportReport", "transport"]
 
@@ -423,7 +424,7 @@ def _sequence(
         energy_out = reports[-1].energy_out
     else:
         flux = SpatialFlux.resolve(state.grid, state.space, state.medium)
-        energy_in = energy_out = spatial_energy(state.spectrum, flux)
+        energy_in = energy_out = _vector_energy(state, flux)
     report = TransportReport(
         elements=tuple(reports),
         energy_in=energy_in,

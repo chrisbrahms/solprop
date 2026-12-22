@@ -136,7 +136,9 @@ class ExternalBeam:
         its axis, mapped exactly per plane wave with the Jacobian
         ``k'_z / k_z``; Gaussian beams (``m = 1``) only. "screen": the waist given
         in the face plane, tilted by the paraxial screen
-        ``exp(-i n omega / c (x sin(theta_x) + y sin(theta_y)))``.
+        ``exp(-i n omega / c (x sin(theta_x) + y sin(theta_y)))``; for a
+        super-Gaussian only, and refused where its field error exceeds the run's
+        launch budget.
     """
 
     angle: tuple[float, float]

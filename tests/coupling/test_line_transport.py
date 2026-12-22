@@ -202,7 +202,8 @@ def test_transport_carries_a_line_field_plane_in_joules_per_metre(grid, air):
         ],
     )
     assert isinstance(moved.basis.space, LineGrid)
-    assert moved.energy() == pytest.approx(report.energy_out, rel=1e-12)
+    component = report.elements[-1].diagnostics["per_component_out"]
+    assert moved.energy() == pytest.approx(component, rel=1e-12)
     assert abs(report.ledger_residual) <= 1e-14 * report.energy_in
 
 

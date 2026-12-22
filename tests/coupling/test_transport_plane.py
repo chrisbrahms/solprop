@@ -130,7 +130,8 @@ def test_the_plane_record_follows_the_elements():
     assert focus.geometry.z == 0.5
     assert focus.geometry.origin == (0.0, 0.0, 0.5)
     assert focus.metric.flux is not None
-    assert focus.energy() == pytest.approx(report.energy_out, rel=1e-12)
+    component = report.elements[-1].diagnostics["per_component_out"]
+    assert focus.energy() == pytest.approx(component, rel=1e-12)
     assert abs(report.ledger_residual) <= 1e-14 * report.energy_in
     assert [step.split(":")[0] for step in focus.provenance.history[-5:]] == [
         "transport[0]",
@@ -163,7 +164,8 @@ def test_a_mirror_turns_the_plane_axes_with_the_polarisation():
     # The gap after the fold moves the plane along the new normal.
     assert folded.geometry.origin == pytest.approx((0.1, 0.0, 0.0), abs=1e-15)
     assert folded.samples.shape[1] == 2
-    assert folded.energy() == pytest.approx(report.energy_out, rel=1e-12)
+    component = report.elements[-1].diagnostics["per_component_out"]
+    assert folded.energy() == pytest.approx(component, rel=1e-12)
     declared = PlaneGeometry(
         0.0, normal=folded.geometry.normal, x_axis=folded.geometry.x_axis
     )
@@ -183,7 +185,7 @@ def test_an_interface_changes_the_plane_medium_and_metric():
     # flux by cos(theta_t) / cos(theta_i): (1 - 1/n^2) <theta^2> / 2 = 1.0e-7 of the
     # energy for this 0.3 mm waist, which the report counts as approximation error.
     assert inside.energy() == pytest.approx(0.96 * ENERGY, rel=2e-7)
-    assert report.specified_loss == pytest.approx(0.04 * ENERGY, rel=1e-7)
+    assert report.specified_loss == pytest.approx(0.04 * report.energy_in, rel=1e-7)
 
 
 @pytest.mark.parametrize("weighting", ["amplitude", "quadrature"])

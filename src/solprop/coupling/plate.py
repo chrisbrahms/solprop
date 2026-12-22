@@ -94,6 +94,7 @@ from solprop.coupling.elements import (
     _node_content,
     _report,
     _same_medium,
+    _sample_energy,
     _spatial_crossing,
     _to_field,
 )
@@ -298,7 +299,7 @@ class _Limits:
 
 
 def _sample_weights(state: SpatialState) -> Float[np.ndarray, "n_modes n_omega"]:
-    """Return each sample's energy per unit ``sum_p |X|^2``, J (SEP 34 measure)."""
+    """Return each sample's flux per unit ``sum_p |X|^2``, J, without its ``E_z``."""
     flux = _flux(state)
     grid = state.grid
     weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)
@@ -573,7 +574,8 @@ class LinearPlate:
         occupied = beyond & (np.max(energy, axis=0) > floor)
         if np.any(occupied):
             self._inside(omega[occupied])  # refuses, naming the range
-        return band & ~beyond, float(np.sum(energy[:, beyond]))
+        left = _sample_energy(state, _flux(state))[:, beyond]
+        return band & ~beyond, float(np.sum(left))
 
     def _central(
         self,
@@ -807,7 +809,9 @@ class LinearPlate:
 
     # ----------------------------------------------------------------- apply
 
-    def apply(self, state: SpatialState) -> ElementResult:
+    def apply(  # noqa: PLR0915 - the plate's whole account
+        self, state: SpatialState
+    ) -> ElementResult:
         """Apply the plate to a plane.
 
         Parameters
@@ -849,6 +853,7 @@ class LinearPlate:
         if self.displacement == "recentre":
             side_x = side_y = 0.0
         weights = _sample_weights(state)
+        energies = _sample_energy(state, _flux(state))
         spectrum = state.spectrum
         if state.n_pol == 1:
             spectrum = np.concatenate([spectrum, np.zeros_like(spectrum)], axis=1)
@@ -865,7 +870,7 @@ class LinearPlate:
             out, lost, dead, moves, diagnostics = self._cartesian(
                 state.space,
                 spectrum,
-                weights,
+                energies,
                 band,
                 omega,
                 n_a,
@@ -878,7 +883,7 @@ class LinearPlate:
             out, lost, dead, moves, diagnostics = self._radial(
                 state.space,
                 spectrum,
-                weights,
+                energies,
                 band,
                 omega,
                 n_a,
@@ -887,7 +892,7 @@ class LinearPlate:
                 affine,
                 limits,
             )
-        energy = float(np.sum(weights[:, None, :] * np.abs(spectrum) ** 2))
+        energy = float(np.sum(energies))
         wrap |= self._warn_moves(state, moves, energy, omega)
         held = state.held
         if self.displacement == "origin":
@@ -946,7 +951,7 @@ class LinearPlate:
         self,
         space: FreeGrid,
         spectrum: np.ndarray,
-        weights: np.ndarray,
+        energies: np.ndarray,
         band: np.ndarray,
         omega: np.ndarray,
         n_a: np.ndarray,
@@ -971,7 +976,7 @@ class LinearPlate:
         kappa_x = 0.0 - np.tile(space.k_x, space.n_y)
         kappa_y = 0.0 - np.repeat(space.k_y, space.n_x)
         optics_all = np.conj(spectrum[:, :, band])  # (n_c, 2, n_band)
-        energy = weights[:, band] * np.sum(np.abs(optics_all) ** 2, axis=1)
+        energy = energies[:, band]
         keep = energy > self.content_floor * float(np.max(energy, initial=0.0))
         dead = float(np.sum(energy[~keep]))
         columns, bins = np.nonzero(keep)
@@ -1047,7 +1052,7 @@ class LinearPlate:
         self,
         space: RadialGrid,
         spectrum: np.ndarray,
-        weights: np.ndarray,
+        energies: np.ndarray,
         band: np.ndarray,
         omega: np.ndarray,
         n_a: np.ndarray,
@@ -1093,8 +1098,9 @@ class LinearPlate:
             block = out[cols]
             block[:, :, band] = np.conj(field)
             out[cols] = block
-            energy_w = weights[cols][:, band]
             power = np.sum(np.abs(optics) ** 2, axis=1)
+            # The ring's flux per unit |E_perp|^2, its mean |E_z|^2 included.
+            energy_w = energies[cols][:, band] / np.where(power > 0.0, power, 1.0)
             dead = float(np.sum((energy_w * power)[~live]))
             residual = np.einsum("rmwij,rjw->rmwi", jones - approx[:, None], optics)
             error_sq = float(

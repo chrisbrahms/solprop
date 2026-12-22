@@ -17,6 +17,7 @@ from typing import Literal, cast
 import numpy as np
 import pytest
 from optmat.solid.models.registry import default_model
+from scipy.special import j0
 
 from crystal_route_cases import THRESHOLDS
 from solprop import fourier
@@ -27,13 +28,18 @@ from solprop.crystal import (
     CrystalMedium,
     CrystalOrientation,
 )
+from solprop.exceptions import TranslationError
 from solprop.grid import FieldGrid, FreeGrid, LineGrid, PlaneWaveGrid
 from solprop.output import MemoryOutput
 from solprop.physdata import OptmatGlass
 from solprop.pulses import GaussianPulse, SpatialPulse
 from solprop.spatial import SpatialMedium
 from solprop.translate.crystal import crystal_columns
-from solprop.translate.crystal_external import central_polarisation, outside_amplitudes
+from solprop.translate.crystal_external import (
+    central_polarisation,
+    outside_amplitudes,
+    screen_error,
+)
 from solprop.translate.crystal_face import (
     apply_exit,
     crystal_face_maps,
@@ -427,3 +433,116 @@ def test_two_tilts_on_a_cartesian_grid_keep_their_polarisation():
     for q, tilt in ((q_x, angle[0]), (q_y, angle[1])):
         centroid = float(np.sum(weight * q) / np.sum(weight))
         assert centroid == pytest.approx(wavenumber * math.sin(tilt), rel=1e-3)
+
+
+def _screen_member(m, waist, theta, polarisation, *, tilt_model="screen"):
+    return CrystalLaunch.external(
+        SpatialPulse(_pulse(), waist, m=m),
+        angle=(theta, 0.0),
+        polarisation=polarisation,
+        outside=AIR,
+        model="reflectionless",
+        tilt_model=tilt_model,
+    ).members[0]
+
+
+def _exact_super_gaussian(space, m, waist, theta, polarisation, wavenumber):
+    """Equal-flux (b_s, b_p) of a tilted super-Gaussian by direct quadrature.
+
+    Its angular spectrum in its own frame by the trapezoidal rule on the profile, at the
+    rotated wave vector of each column, with the Jacobian k'_z / k_z.
+    """
+    q_x, q_y = crystal_columns(space)
+    k_z = np.sqrt(np.maximum(wavenumber**2 - q_x**2 - q_y**2, 1.0))
+    across = q_x * math.cos(theta) - k_z * math.sin(theta)
+    along = q_x * math.sin(theta) + k_z * math.cos(theta)
+    x = np.linspace(-3 * waist, 3 * waist, 601)
+    step = x[1] - x[0]
+    if isinstance(space, LineGrid):
+        profile = np.exp(-((np.abs(x) / waist) ** (2 * m)))
+        shape = np.cos(np.outer(across, x)) @ profile * step
+    else:
+        # A round footprint: the beam is wider in y, by 1 / cos(theta).
+        radius = np.linspace(0, 3 * waist, 1201)
+        profile = np.exp(-((radius / waist) ** (2 * m))) * radius
+        kappa = np.hypot(across, q_y / math.cos(theta))
+        shape = j0(np.outer(kappa, radius)) @ profile * (radius[1] - radius[0])
+    amplitude = shape * along / k_z
+    if polarisation == "s":
+        lab = np.stack([0 * across, 1 + 0 * across, -q_y / along], axis=0)
+    else:
+        lab = np.stack([1 + 0 * across, 0 * across, -across / along], axis=0)
+    e_x = lab[0] * math.cos(theta) + lab[2] * math.sin(theta)
+    e_z = -lab[0] * math.sin(theta) + lab[2] * math.cos(theta)
+    field = np.stack([e_x, lab[1], e_z]) * amplitude * np.sqrt(k_z)
+    return np.where(wavenumber**2 > q_x**2 + q_y**2, field, 0.0)
+
+
+@pytest.mark.parametrize("m", [2, 4])
+@pytest.mark.parametrize("polarisation", ["s", "p"])
+@pytest.mark.parametrize("kind", ["line", "cartesian"])
+def test_the_screen_error_is_its_distance_from_the_exact_beam(m, polarisation, kind):
+    # V21, option B for the super-Gaussian members it is admitted for.
+    theta, waist = 0.1, 30e-6
+    space = (
+        LineGrid(150e-6, 1024) if kind == "line" else FreeGrid(75e-6, 160, 75e-6, 160)
+    )
+    index = outside_index(AIR, GRID)
+    omega = np.asarray(GRID.omega)
+    carrier = int(np.argmin(np.abs(omega - 2 * math.pi * C / 800e-9)))
+    member = _screen_member(m, waist / math.cos(theta), theta, polarisation)
+    b = outside_amplitudes(member, GRID, space, index)[:, :, carrier]
+    trial = sp_to_transverse(
+        outside_amplitudes(member, GRID, space, index), index, GRID, space
+    )[:, :, carrier]
+    k = float(omega[carrier] / C)
+    q_x, q_y = crystal_columns(space)
+    k_z = np.sqrt(np.maximum(k**2 - q_x**2 - q_y**2, 1.0))
+    e_z = -(q_x * trial[:, 0] + q_y * trial[:, 1]) / k_z
+    got = np.stack([trial[:, 0], trial[:, 1], e_z]) * np.sqrt(k_z)
+    # The stored spectrum's phase origin is the first node, and it is a conjugate.
+    x_0 = float(np.asarray(space.x)[0])
+    y_0 = 0.0 if kind == "line" else float(np.asarray(space.y)[0])
+    exact = _exact_super_gaussian(space, m, waist, theta, polarisation, k) * np.exp(
+        -1j * (q_x * x_0 + q_y * y_0)
+    )
+    assert np.linalg.norm(b) > 0
+    got, exact = got / np.linalg.norm(got), exact / np.linalg.norm(exact)
+    overlap = abs(np.vdot(got, exact))
+    measured = math.sqrt(max(2.0 - 2.0 * overlap, 0.0))
+    # The estimate at the carrier: it is quoted at the longest occupied wavelength.
+    power = np.abs(outside_amplitudes(member, GRID, space, index)) ** 2
+    bins = np.sum(power, axis=(0, 1))
+    longest = np.min(omega[(bins > 1e-6 * bins.max()) & (omega > 0)])
+    estimate = screen_error(member, GRID, space, index) * longest / omega[carrier]
+    if kind == "line":
+        assert measured == pytest.approx(estimate, rel=0.03)
+    else:
+        assert 0.9 * estimate < measured < 1.01 * estimate
+
+
+def test_the_screen_is_refused_above_the_launch_budget():
+    space = LineGrid(150e-6, 1024)
+    member = _screen_member(2, 30e-6, 0.05, "s")
+    launch = CrystalLaunch((member,))
+    error = screen_error(member, GRID, space, outside_index(AIR, GRID))
+
+    def realise(budget, what=launch):
+        return crystal_launch_state(
+            what,
+            GRID,
+            space,
+            BBO,
+            ORIENTATION,
+            frame=FRAME,
+            thresholds=CONE,
+            launch_budget=budget,
+        )
+
+    with pytest.raises(TranslationError, match="paraxial tilt screen has a relative"):
+        realise(0.99 * error)
+    realise(1.01 * error)
+    # A Gaussian has the exact form, whatever the budget.
+    gaussian = CrystalLaunch((_screen_member(1, 30e-6, 0.05, "s"),))
+    with pytest.raises(TranslationError, match="tilt_model='frame'"):
+        realise(0.5, gaussian)

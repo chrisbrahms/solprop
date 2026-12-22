@@ -37,7 +37,8 @@ not part of the beam and is left at zero.
 laboratory transverse polarisation of the central ray's ``s`` or ``q_hat``, and tilted
 by the screen ``exp(-i n_a omega / c (x sin(theta_x) + y sin(theta_y)))`` on the
 nodes, as :class:`~solprop.pulses.SpatialPulse` tilts; then read as a transverse field
-(:func:`~solprop.translate.crystal_face.transverse_to_sp`).
+(:func:`~solprop.translate.crystal_face.transverse_to_sp`). Its error is
+:func:`screen_error`, which the launch judges against its budget.
 """
 
 import dataclasses
@@ -57,7 +58,15 @@ from solprop.pulses import SpatialPulse
 from solprop.translate.crystal import crystal_columns
 from solprop.translate.crystal_face import transverse_to_sp
 
-__all__ = ["beam_axes", "central_polarisation", "outside_amplitudes"]
+__all__ = [
+    "beam_axes",
+    "central_polarisation",
+    "outside_amplitudes",
+    "screen_error",
+]
+
+_OCCUPIED_BIN = 1e-6
+"""The share of the strongest bin's energy above which a bin counts as occupied."""
 
 
 def beam_axes(angle: tuple[float, float]) -> Float[np.ndarray, "3 3"]:
@@ -283,6 +292,64 @@ def outside_amplitudes(
     ]
     amplitudes = np.stack([e_s, e_p], axis=1) * (scale * phase)[:, None, :]
     return np.where(live[:, None, :], amplitudes, 0.0)
+
+
+def screen_error(
+    member: LaunchMember,
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+    index: Float[np.ndarray, " n_omega"],
+) -> float:
+    r"""Return the relative field error of a member built by the "screen" model.
+
+    To first order in ``1 / (k w)``, and with both fields scaled to the same vector
+    flux, :math:`\epsilon_B=c_m\tan\theta/(kw)` (SEP 62 section 6.4): the screen
+    leaves out the beam's propagation across its tilted footprint and the turned
+    longitudinal field. ``w`` is the waist normal to the axis in the plane of incidence,
+    the footprint's times ``cos(theta)``, and ``k`` that of the longest wavelength the
+    pulse occupies (:data:`_OCCUPIED_BIN`). On a Cartesian grid a round footprint is a
+    beam wider across the plane of incidence than in it, and the value is an upper
+    estimate.
+
+    Parameters
+    ----------
+    member : LaunchMember
+        A :class:`~solprop.pulses.SpatialPulse` with an
+        :class:`~solprop.crystal.launch.ExternalBeam`.
+    grid : TimeGrid
+        The run's temporal grid.
+    space : PlaneWaveGrid or FreeGrid
+        The run's transverse grid: a line has its own coefficient.
+    index : numpy.ndarray
+        The outside medium's real index per bin.
+
+    Returns
+    -------
+    float
+        The rms field error over the field's norm; 0 at normal incidence.
+    """
+    external = cast("ExternalBeam", member.external)
+    beam = cast("SpatialPulse", member.beam)
+    cosine = float(beam_axes(external.angle)[2, 2])
+    tangent = math.sqrt(max(1.0 - cosine**2, 0.0)) / cosine
+    m = float(beam.m)
+    if isinstance(space, LineGrid):
+        jones, _, _ = central_polarisation(external)
+        half = 1.0 / (2.0 * m)
+        polarised = float(np.abs(jones[0]) ** 2)  # e_1 lies in the plane of incidence
+        square = (
+            (m**4 / 4.0 * (2.0 - half + half**2) + m**2 / 2.0 * polarised)
+            * 2.0 ** (1.0 / m)
+            * math.gamma(2.0 - half)
+            / math.gamma(half)
+        )
+    else:
+        square = m**2 * (m**2 + 2.0) / 4.0 * 2.0 ** (1.0 / m) / math.gamma(1.0 / m)
+    power = np.abs(_temporal_spectrum(member, grid)) ** 2
+    omega = np.asarray(grid.omega, dtype=np.float64)
+    occupied = (power > _OCCUPIED_BIN * np.max(power)) & (omega > 0.0)
+    wavenumber = float(np.min((index * omega)[occupied])) / C
+    return math.sqrt(square) * tangent / (wavenumber * beam.waist * cosine)
 
 
 def _displacement(beam: object) -> tuple[float, float]:

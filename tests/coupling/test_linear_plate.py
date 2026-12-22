@@ -1316,6 +1316,24 @@ def test_a_ring_with_the_optic_axis_along_the_beam_has_no_preferred_axis():
         np.testing.assert_allclose(matrix, matrix[0, 0] * np.eye(2), atol=1e-12)
 
 
+@pytest.mark.parametrize("face", ["reflectionless", "fresnel"])
+@pytest.mark.parametrize(
+    "space", [FreeGrid(60e-6, 32, 60e-6, 32), RadialGrid(60e-6, 32)]
+)
+def test_an_oblique_plate_closes_its_account_in_the_vector_flux(face, space):
+    # A 12 um beam, 21 mrad, and on the Cartesian grid a plate tilted by 0.5 rad: the
+    # energy that leaves is what enters less the faces' reflection, to rounding.
+    tilt = None if isinstance(space, RadialGrid) else ("y", 0.5)
+    plate = LinearPlate(SpatialMedium(material=1.5 + 0j), 20e-6, AIR, face, tilt=tilt)
+    _, report = transport(_plane(space, waist=12e-6), [plate])
+    element = report.elements[0]
+    assert abs(element.approximation_error) < 1e-12 * element.energy_in
+    if face == "fresnel":
+        assert element.specified_loss > 0.05 * element.energy_in
+    else:
+        assert abs(element.specified_loss) < 1e-12 * element.energy_in
+
+
 def test_a_fresnel_ring_transmits_the_azimuthal_mean_energy():
     axis = np.array([1.0, 0.0, 1.0]) / math.sqrt(2)
     ring = _ring(1.0, model="fresnel", axis=axis)
@@ -1392,8 +1410,8 @@ def test_light_that_meets_the_other_face_is_told_from_evanescent_light():
         _, report = transport(plane, [plate])
         shares[sign] = report.elements[0].diagnostics["back_facing_share"]
     away = max(shares, key=shares.__getitem__)
-    # The energy measure of the oblique copy carries cos(theta).
-    assert shares[away] == pytest.approx(1e-6 * math.cos(math.radians(40)), rel=0.02)
+    # The oblique copy is p-polarised: its vector flux carries 1 / cos(theta).
+    assert shares[away] == pytest.approx(1e-6 / math.cos(math.radians(40)), rel=0.02)
     assert shares[-away] < 1e-12
     with pytest.raises(CouplingError, match="would meet its other face"):
         transport(_with_steep_wave(space, away * math.radians(40), 0.01), [plate])

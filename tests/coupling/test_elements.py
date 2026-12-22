@@ -19,11 +19,13 @@ from solprop.coupling.elements import (
     Mirror,
     PlanarInterface,
     PolarisationTransform,
+    ScreenCertificate,
     SpatialState,
     SpectralCalibration,
     SpectralTransfer,
     ThinLens,
     TransmissionMask,
+    _apply_screen,
     _delay_crossing,
     _inner_bounds,
     _spatial_crossing,
@@ -756,3 +758,203 @@ def test_a_delay_counts_what_passes_the_period_apart_from_the_collar():
     assert wrapped == pytest.approx(0.01, rel=1e-12)
     # Nothing moved, nothing wraps, whatever the edge holds.
     assert _delay_crossing(power[None], grid, [0.0])[2] == 0.0
+
+
+# --------------------------------------- SEP 62 section 4.2: V27 and V28
+
+
+def _one_bin(space, grid, field) -> SpatialState:
+    """Return a state in vacuum with `field`, (n_columns, 2), on the carrier's bin."""
+    spectrum = np.zeros((space.n_columns, 2, grid.n_omega), complex)
+    spectrum[:, :, int(np.argmin(np.abs(grid.omega - grid.omega0)))] = field
+    return SpatialState(grid, space, spectrum, SpatialMedium())
+
+
+def _wave_number(grid) -> float:
+    return float(grid.omega[int(np.argmin(np.abs(grid.omega - grid.omega0)))]) / C
+
+
+def _grating_case(grid, polarisation, *, depth=0.02, cosine=0.05, width=600e-6):
+    """A beam on a line and a phase grating that scatters it to `cosine`."""
+    space = LineGrid(1.2e-3, 2**13)
+    k = _wave_number(grid)
+    beam = np.exp(-((np.asarray(space.x) / width) ** 2))
+    state = _one_bin(space, grid, np.fft.fft(beam)[:, None] * np.asarray(polarisation))
+
+    band = int(np.count_nonzero(grid.active_mask & (grid.omega > 0)))
+    phase = depth * np.cos(math.sqrt(1 - cosine**2) * k * np.asarray(space.x))
+    return state, np.exp(1j * phase)[:, None] * np.ones(band)
+
+
+def _screened(state, screen, model_error):
+    """Apply a phase screen; `TransmissionMask` takes no line plane."""
+    return _apply_screen(
+        state, screen, element="grating", model_error=model_error, phase_only=True
+    )
+
+
+def test_a_grating_that_scatters_p_light_to_grazing_is_refused(grid: EnvelopeGrid):
+    # V27: 2e-4 of the beam at cos(theta) = 0.05. An s wave there loses nearly all its
+    # flux, 2e-4 of the beam's; a p wave's grows by 1 / 0.05, 3.8e-3 of the beam's.
+    state, screen = _grating_case(grid, (0.0, 1.0), width=200e-6)
+    admitted = _screened(state, screen, 1e-3)
+    change = admitted.report.energy_out / admitted.report.energy_in - 1
+    assert change == pytest.approx(-1.9e-4, rel=0.03)
+    state, screen = _grating_case(grid, (1.0, 0.0), width=200e-6)
+    with pytest.raises(CouplingError, match=r"thin-screen defect is 3\.\d+e-03"):
+        _screened(state, screen, 1e-3)
+    loose = _screened(state, screen, 1e-2)
+    change = loose.report.energy_out / loose.report.energy_in - 1
+    assert change == pytest.approx(3.8e-3, rel=0.03)
+
+
+def _within(
+    certificate: ScreenCertificate | None, change: float, energy: float
+) -> None:
+    assert certificate is not None
+    bound = certificate.defect_in + certificate.defect_out
+    assert abs(change) <= bound + 1e-12 * energy
+
+
+def test_no_grating_changes_the_flux_by_more_than_its_certificate(grid: EnvelopeGrid):
+    rng = np.random.default_rng(5)
+    closest = 0.0
+    for _ in range(40):
+        angle, phase = rng.uniform(0, 2 * np.pi, 2)
+        jones = (np.cos(angle), np.sin(angle) * np.exp(1j * phase))
+        state, screen = _grating_case(
+            grid,
+            jones,
+            depth=10 ** rng.uniform(-3, -0.5),
+            cosine=rng.uniform(0.05, 1.0),
+            width=rng.uniform(50e-6, 250e-6),
+        )
+        result = _screened(state, screen, 0.9).report
+        change = result.energy_out - result.energy_in
+        _within(result.certificate, change, result.energy_in)
+        certificate = result.certificate
+        assert certificate is not None
+        bound = certificate.defect_in + certificate.defect_out
+        closest = max(closest, abs(change) / bound)
+    assert closest > 0.5  # The bound is not idle.
+
+
+def test_the_certificate_is_the_same_on_a_radial_and_a_cartesian_grid(
+    beam: BeamFactory,
+):
+    # The s and the p defects have opposite signs: added before the magnitude they
+    # would cancel on a ring, and certify the lens at the fourth order in the angle.
+    defects = []
+    for space, jones in (
+        (RadialGrid(120e-6, 128), (1.0,)),
+        (FreeGrid(120e-6, 96, 120e-6, 96), (1.0,)),
+        (FreeGrid(120e-6, 96, 120e-6, 96), (1 / math.sqrt(2), 1j / math.sqrt(2))),
+    ):
+        result = ThinLens(1e-3, model_error=0.05).apply(beam(space, 20e-6, jones=jones))
+        certificate = result.report.certificate
+        assert certificate is not None
+        defects.append(certificate.defect_out / result.report.energy_in)
+    # <theta^2> / 2 of the converging beam, w / (sqrt(2) f) and its diffraction.
+    expected = 0.5 * ((20e-6 / 1e-3) ** 2 / 2 + 2 / (2 * np.pi / 800e-9 * 20e-6) ** 2)
+    assert defects == pytest.approx([expected] * 3, rel=0.02)
+
+
+def _random_columns(space, grid, rng, reach=0.9) -> SpatialState:
+    """Random two-component content on the columns within `reach` of grazing."""
+    size = np.sqrt(np.asarray(space.kperp_sq)) / _wave_number(grid)
+    noise = rng.normal(size=(space.n_columns, 4)) @ np.array(
+        [[1, 0], [1j, 0], [0, 1], [0, 1j]]
+    )
+    return _one_bin(space, grid, noise * (size < reach)[:, None])
+
+
+V28_SPACES = [LineGrid(16e-6, 64), FreeGrid(16e-6, 64, 16e-6, 64)]
+
+
+@pytest.mark.parametrize("space", V28_SPACES)
+def test_a_unitary_map_keeps_the_vector_flux_of_every_wave(space, grid: EnvelopeGrid):
+    rng = np.random.default_rng(1)
+    state = _random_columns(space, grid, rng)
+    for _ in range(4):
+        raw = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))
+        unitary = np.linalg.qr(raw)[0]
+        report = PolarisationTransform(unitary).apply(state).report
+        assert report.energy_out == pytest.approx(report.energy_in, rel=1e-13)
+        passive = unitary @ np.diag([1.0, 0.3]) @ unitary.conj().T
+        report = PolarisationTransform(passive).apply(state).report
+        assert 0.0 < report.specified_loss < 0.91 * report.energy_in
+    same = PolarisationTransform(0.8j * np.eye(2)).apply(state)
+    band = grid.active_mask & (grid.omega > 0)
+    np.testing.assert_allclose(
+        same.state.spectrum[..., band],
+        np.conj(0.8j) * state.spectrum[..., band],
+        rtol=1e-15,
+    )
+
+
+@pytest.mark.parametrize("space", V28_SPACES)
+def test_a_half_wave_map_turns_an_oblique_s_wave_into_p_without_gain(
+    space, grid: EnvelopeGrid
+):
+    # One wave near 30 deg in the x-z plane. On (E_x, E_y) the map would raise the
+    # flux by 1 / cos^2(theta), 4/3 at 30 deg.
+    column = round(math.sin(math.pi / 6) * _wave_number(grid) / float(space.k_x[1]))
+    field = np.zeros((space.n_columns, 2), complex)
+    field[column] = (0.0, 1.0)
+    state = _one_bin(space, grid, field)
+    turn = PolarisationTransform(np.array([[0.0, 1.0], [1.0, 0.0]]))
+    turned = turn.apply(state)
+    assert turned.report.energy_out == pytest.approx(turned.report.energy_in, rel=1e-14)
+    carrier = int(np.argmin(np.abs(grid.omega - grid.omega0)))
+    cosine = math.sqrt(1 - (float(space.k_x[column]) / _wave_number(grid)) ** 2)
+    # The p wave's transverse part is cos(theta) of its field.
+    assert abs(turned.state.spectrum[column, 0, carrier]) == pytest.approx(cosine)
+    back = turn.apply(turned.state)
+    np.testing.assert_allclose(back.state.spectrum, state.spectrum, atol=1e-15)
+
+
+@pytest.mark.parametrize("space", V28_SPACES)
+@pytest.mark.parametrize("s_axis", [(0, 1, 0), (1, 0, 0)])
+def test_a_lossless_mirror_keeps_the_vector_flux(space, s_axis, grid: EnvelopeGrid):
+    state = _random_columns(space, grid, np.random.default_rng(2))
+    outgoing = np.cross(s_axis, (0, 0, 1))
+    for r_p, r_s in ((1.0, 1j), (1.0, 1.0), (1.0, -1.0)):
+        report = Mirror(r_p, r_s, (0, 0, 1), outgoing, s_axis).apply(state).report
+        assert report.energy_out == pytest.approx(report.energy_in, rel=1e-13)
+
+
+def test_a_perfect_conductor_acts_as_before_but_on_the_nyquist_column(
+    grid: EnvelopeGrid,
+):
+    # On a 32-node axis of 0.7 um steps the Nyquist column is at 35 deg. The image
+    # x -> -x maps it to itself, so the reflected direction is not on the grid.
+    space = FreeGrid(11.2e-6, 32, 11.2e-6, 32)
+    state = _random_columns(space, grid, np.random.default_rng(3), reach=2.0)
+    result = Mirror(
+        **CONDUCTOR, incident=(0, 0, 1), outgoing=(1, 0, 0), s_axis=(0, 1, 0)
+    )
+    after = result.apply(state)
+    carrier = int(np.argmin(np.abs(grid.omega - grid.omega0)))
+
+    def cube(plane):
+        return plane.spectrum[:, :, carrier].reshape(32, 32, 2)
+
+    plain = cube(state)[:, (-np.arange(32)) % 32] * np.array([1.0, -1.0])
+    ordinary = np.arange(32) != 16
+    np.testing.assert_allclose(
+        cube(after.state)[:, ordinary], plain[:, ordinary], atol=1e-12
+    )
+    assert np.max(np.abs(cube(after.state)[:, 16] - plain[:, 16])) > 0.1
+    # Its flux is kept, by itself: every other column cleared.
+    only = np.zeros_like(state.spectrum)
+    index = np.arange(32) * 32 + 16
+    only[index] = state.spectrum[index]
+    report = result.apply(state.with_spectrum(only)).report
+    assert report.energy_out == pytest.approx(report.energy_in, rel=1e-13)
+    assert report.energy_in > 0
+
+
+def test_a_scalar_plane_stays_scalar_through_a_perfect_conductor(beam: BeamFactory):
+    space = FreeGrid(60e-6, 32, 60e-6, 32)
+    fold = Mirror(**CONDUCTOR, incident=(0, 0, 1), outgoing=(1, 0, 0), s_axis=(0, 1, 0))
+    assert fold.apply(beam(space, 20e-6)).state.n_pol == 1

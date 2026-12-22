@@ -148,8 +148,11 @@ def assert_coupled(report: CouplingReport, received=None) -> None:
 
 def assert_transported(report: TransportReport) -> None:
     """Assert a transport ledger: passive, closed and with nothing restored."""
-    # A lossless element such as FreeSpace keeps the energy to rounding.
-    assert report.energy_out <= report.energy_in * (1 + 1e-12)
+    # A lossless element such as FreeSpace keeps the energy to rounding. A thin screen
+    # may raise it, by turning p light to steeper angles, within its certificate.
+    screens = [item.certificate for item in report.elements if item.certificate]
+    slack = sum(item.defect_in + item.defect_out for item in screens)
+    assert report.energy_out <= report.energy_in * (1 + 1e-12) + slack
     # Each element books its change as loss, removal or signed approximation
     # error; the chain closes to the rounding of those sums.
     assert abs(report.ledger_residual) <= 1e-12 * report.energy_in
@@ -764,7 +767,8 @@ def test_a_capillary_exit_at_a_distant_free_space_plane(capillary_exit):
         assert_transported(ledger)
         assert far.geometry.z == pytest.approx(plane.geometry.z + distance)
         assert abs(ledger.approximation_error) < 1e-3 * ledger.energy_in
-        assert far.energy() == pytest.approx(ledger.energy_out, rel=1e-12)
+        component = ledger.elements[-1].diagnostics["per_component_out"]
+        assert far.energy() == pytest.approx(component, rel=1e-12)
         intensity = np.abs(far.node_spectra()[:, 0, centre]) ** 2
         patterns.append(distance**2 * intensity)
     first = np.max(np.abs(patterns[1] - patterns[0])) / np.max(patterns[1])

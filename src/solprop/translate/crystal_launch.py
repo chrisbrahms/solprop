@@ -175,7 +175,7 @@ from solprop.translate.crystal import (
     crystal_columns,
     product_box,
 )
-from solprop.translate.crystal_external import outside_amplitudes
+from solprop.translate.crystal_external import outside_amplitudes, screen_error
 from solprop.translate.crystal_face import (
     apply_entrance,
     crystal_face_maps,
@@ -579,6 +579,7 @@ def _external(
     """
     external = cast("ExternalBeam", member.external)
     index = outside_index(external.outside, grid)
+    _refuse_screen(member, grid, space, index, budget)
     formed = outside_amplitudes(member, grid, space, index)
     maps = crystal_face_maps(external.outside, tables, grid, space, external.model)
     keep = kept & maps.propagating
@@ -592,6 +593,41 @@ def _external(
     transmitted = float(np.sum(equal_flux_energy(amplitudes, grid, space)))
     account = ExternalAccount(before, transmitted, before - transmitted, scalar)
     return amplitudes, share, account
+
+
+def _refuse_screen(
+    member: LaunchMember,
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+    index: Float[np.ndarray, " n_omega"],
+    budget: float,
+) -> None:
+    """Refuse a "screen" member that has an exact form, or whose error is too large.
+
+    The paraxial tilt screen stands in where the beam's own frame has no closed form
+    (a super-Gaussian), while its field error
+    (:func:`~solprop.translate.crystal_external.screen_error`) is within the launch
+    budget (SEP 62 section 6.4).
+    """
+    external = cast("ExternalBeam", member.external)
+    if external.tilt_model != "screen" or not isinstance(member.beam, SpatialPulse):
+        return
+    if member.beam.m == 1:
+        msg = (
+            "tilt_model='screen' is a paraxial model for super-Gaussian members: a "
+            "Gaussian (m = 1) is exact with tilt_model='frame'"
+        )
+        raise TranslationError(msg)
+    error = screen_error(member, grid, space, index)
+    if error > budget:
+        msg = (
+            f"the paraxial tilt screen has a relative field error of {error:.3e} for "
+            f"this member (m={member.beam.m:g}, waist {member.beam.waist:.3e} m, angle "
+            f"{external.angle!r} rad), above the launch budget {budget:.3e}: raise "
+            "launch_budget if that error is acceptable, or use a Gaussian member, a "
+            "wider beam or a smaller angle"
+        )
+        raise TranslationError(msg)
 
 
 def _refuse_plane(
