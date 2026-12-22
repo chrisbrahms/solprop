@@ -19,6 +19,7 @@ from solprop.coupling.elements import (
     Mirror,
     PlanarInterface,
     PolarisationTransform,
+    Recentre,
     ScreenCertificate,
     SpatialState,
     SpectralCalibration,
@@ -26,6 +27,7 @@ from solprop.coupling.elements import (
     ThinLens,
     TransmissionMask,
     _apply_screen,
+    _centroid,
     _delay_crossing,
     _inner_bounds,
     _spatial_crossing,
@@ -958,3 +960,41 @@ def test_a_scalar_plane_stays_scalar_through_a_perfect_conductor(beam: BeamFacto
     space = FreeGrid(60e-6, 32, 60e-6, 32)
     fold = Mirror(**CONDUCTOR, incident=(0, 0, 1), outgoing=(1, 0, 0), s_axis=(0, 1, 0))
     assert fold.apply(beam(space, 20e-6)).state.n_pol == 1
+
+
+# ------------------------------------------- SEP 62 section 4.8: deliberate moves
+
+
+def _lobes(grid, *parts) -> SpatialState:
+    """Lobes of 40 um, (energy, centre) each, on a line of period 2.4 mm."""
+    space = LineGrid(1.2e-3, 512)
+    x = np.asarray(space.x)
+    field = sum(np.sqrt(u) * np.exp(-(((x - at) / 40e-6) ** 2)) for u, at in parts)
+    return _one_bin(space, grid, np.fft.fft(field)[:, None] * np.array([1.0, 0.0]))
+
+
+def test_recentre_refuses_to_wrap_an_outer_lobe(grid: EnvelopeGrid):
+    # The centroid, -0.54 mm, moved to 0 takes the second lobe to 1.44 mm, which is
+    # -0.96 mm in the window: nothing in the edge band, and the centroid at -0.48 mm.
+    with pytest.raises(CouplingError, match=r"Recentre moves .* carries 2\.000e-01"):
+        Recentre().apply(_lobes(grid, (0.8, -0.9e-3), (0.2, 0.9e-3)))
+    # The same lobes nearer each other: the outer one stays inside.
+    near = Recentre().apply(_lobes(grid, (0.8, -0.6e-3), (0.2, 0.6e-3)))
+    assert _centroid(near.state)[0] == pytest.approx(0.0, abs=1e-15)
+    assert near.report.diagnostics["wrapped_share"] < 1e-12
+    # A satellite below the budget is moved, and its share reported.
+    weak = Recentre().apply(_lobes(grid, (1.0, -0.9e-3), (5e-5, 0.9e-3)))
+    assert weak.report.diagnostics["wrapped_share"] == pytest.approx(5e-5, rel=1e-3)
+
+
+def test_a_displacement_refuses_to_wrap(grid: EnvelopeGrid):
+    state = _lobes(grid, (0.8, -0.9e-3), (0.2, 0.9e-3))
+    for tilt in ({}, {"tilt": (1e-3, 0.0), "model_error": 1e-2}):
+        with pytest.raises(CouplingError, match=r"Alignment moves .* past the window"):
+            Alignment(displacement=(0.54e-3, 0.0), **tilt).apply(state)
+        inward = Alignment(displacement=(0.1e-3, 0.0), **tilt).apply(state)
+        assert inward.report.diagnostics["wrapped_share"] < 1e-4
+    # Light that only reaches the edge band has not wrapped.
+    single = _lobes(grid, (1.0, 0.0))
+    moved = Alignment(displacement=(-1.0e-3, 0.0)).apply(single)
+    assert _centroid(moved.state)[0] == pytest.approx(-1.0e-3, rel=1e-6)

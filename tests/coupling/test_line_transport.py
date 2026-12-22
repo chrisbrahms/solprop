@@ -139,6 +139,11 @@ def test_an_element_on_a_line_is_the_cartesian_element_per_metre_of_y(beam, air,
     elif isinstance(element, LinearPlate):
         # The flat copy is uniform in y and fills its y edge band by construction.
         flat_element = dataclasses.replace(element, edge_tolerance=0.2)
+    elif isinstance(element, Alignment):
+        # A line ignores the move in y, which is refused on the flat copy: uniform in
+        # y, it would carry light past the window's edge.
+        shift = (element.displacement[0], 0.0)
+        flat_element = dataclasses.replace(element, displacement=shift)
     else:
         flat_element = element
     _assert_same(element.apply(line), flat_element.apply(flat))

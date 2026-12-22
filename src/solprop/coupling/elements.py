@@ -86,6 +86,8 @@ __all__ = [
 ]
 
 _EPS = float(np.finfo(float).eps)
+# The energy share a deliberate move may carry past the window's edge (SEP 62 4.8).
+_WRAP_BUDGET = 1e-4
 _CHUNK = 2**20
 """Complex elements of a direct-summation kernel block (16 MiB)."""
 _OCCUPIED = 1e-12
@@ -881,9 +883,38 @@ def _translation_crossing(
     The node content is the reference measure of :func:`_edge_share`.
     """
     space = cast("FreeGrid", state.space)
+    return _spatial_crossing(_state_content(state)[None], space, [move])
+
+
+def _state_content(state: SpatialState) -> Float[np.ndarray, " n_nodes"]:
+    """Return a state's reference-measure content at each transverse node."""
     index = np.real(_index(state.medium, state.grid))
-    content = _node_content(space, state.grid, index, _to_field(space, state.spectrum))
-    return _spatial_crossing(content[None], space, [move])
+    field = _to_field(state.space, state.spectrum)
+    return _node_content(state.space, state.grid, index, field)
+
+
+def _checked_wrap(
+    content: Float[np.ndarray, " n_nodes"],
+    space: FreeGrid,
+    move: tuple[float, float],
+    element: str,
+) -> float:
+    """Return the share a deliberate move wraps, refusing it above `_WRAP_BUDGET`.
+
+    What passes the edge of the whole window comes back in at the other side, where no
+    later element can tell it from light that belongs there. Light that only enters
+    the edge band has not wrapped, and is left to the tests of what follows.
+    """
+    wrapped = _spatial_crossing(content[None], space, [move])[2]
+    if wrapped > _WRAP_BUDGET:
+        msg = (
+            f"{element} moves the field by ({move[0]:.3e}, {move[1]:.3e}) m and "
+            f"carries {wrapped:.3e} of its energy past the window's edge (budget "
+            f"{_WRAP_BUDGET:g}): the periodic translation would wrap it back in at "
+            "the other side. Widen the window"
+        )
+        raise CouplingError(msg)
+    return wrapped
 
 
 def _delay_crossing(
@@ -1814,8 +1845,9 @@ class Alignment:
         Raises
         ------
         CouplingError
-            If a nonzero alignment is asked of a radial grid, or a tilt has no
-            budget or exceeds it.
+            If a nonzero alignment is asked of a radial grid, a tilt has no
+            budget or exceeds it, or the displacement carries more than 1e-4 of the
+            energy past the window's edge.
         """
         values = (*self.displacement, *self.tilt)
         if not all(math.isfinite(value) for value in values) or any(
@@ -1861,6 +1893,11 @@ class Alignment:
                 gradient=np.broadcast_to(slope * wavenumber, (x.size, wavenumber.size)),
             )
             current = result.state
+        wrapped = 0.0
+        if any(self.displacement):
+            wrapped = _checked_wrap(
+                _state_content(current), space, self.displacement, "Alignment"
+            )
         shift = _translation_factor(space, self.displacement)
         moved = current.with_spectrum(shift[:, None, None] * current.spectrum)
         flux = _flux(state)
@@ -1868,10 +1905,18 @@ class Alignment:
         measured_out = _measure(moved, flux)
         label = f"Alignment(displacement={self.displacement} m, tilt={self.tilt} rad)"
         if result is None:
-            return ElementResult(moved, _report(label, measured_in, measured_out))
+            extras = _Extras(diagnostics={"wrapped_share": wrapped})
+            return ElementResult(
+                moved, _report(label, measured_in, measured_out, extras=extras)
+            )
         report = replace(
             result.report,
             element=label,
+            diagnostics=dict(result.report.diagnostics)
+            | {
+                "per_component_out": measured_out.component,
+                "wrapped_share": wrapped,
+            },
             energy_out=measured_out.energy,
             spectrum_out=measured_out.spectrum,
             approximation_error=measured_out.energy
@@ -1881,17 +1926,19 @@ class Alignment:
         return ElementResult(moved, report)
 
 
-def _centroid(state: SpatialState) -> tuple[float, float]:
+def _centroid(
+    state: SpatialState, content: Float[np.ndarray, " n_nodes"] | None = None
+) -> tuple[float, float]:
     """Return the energy centroid of a Cartesian state in its window, m.
 
     The reference-measure content of each node (index-weighted, summed over the
     components and the bins), as :func:`_edge_share` reads it; ``(0, 0)`` for a
     zero field.
+
+    - ``content``: :func:`_state_content` of the state, when it is at hand.
     """
-    index = np.real(_index(state.medium, state.grid))
-    content = _node_content(
-        state.space, state.grid, index, _to_field(state.space, state.spectrum)
-    )
+    if content is None:
+        content = _state_content(state)
     total = float(np.sum(content))
     if total == 0:
         return 0.0, 0.0
@@ -1910,7 +1957,9 @@ class Recentre:
     depend on how the input was stored. This is a physical move, of
     ``-(held + centroid)``, reported as ``recentred_x``/``_y`` (m, the plane's own
     axes), beside its two parts: ``window_shift_x``/``_y`` (the field's
-    translation) and ``held_cleared_x``/``_y``.
+    translation) and ``held_cleared_x``/``_y``. A move that would carry more than
+    1e-4 of the energy past the window's edge is refused: with two lobes far apart
+    the outer one would wrap, and the centroid not come to rest on the axis.
 
     A radial plane holds a centred beam by construction: there the element is the
     identity, and a nonzero held shift is refused. A line plane (uniform in y) is
@@ -1933,7 +1982,8 @@ class Recentre:
         Raises
         ------
         CouplingError
-            If a radial plane holds a nonzero shift.
+            If a radial plane holds a nonzero shift, or the move carries more than
+            1e-4 of the energy past the window's edge.
         """
         flux = _flux(state)
         measured = _measure(state, flux)
@@ -1952,6 +2002,7 @@ class Recentre:
                 "window_shift_y",
                 "held_cleared_x",
                 "held_cleared_y",
+                "wrapped_share",
             )
             diagnostics: dict[str, float] = dict.fromkeys(names, 0.0)
             return ElementResult(
@@ -1964,10 +2015,12 @@ class Recentre:
                 ),
             )
         space = state.space
-        x, y = _centroid(state)
+        content = _state_content(state)
+        x, y = _centroid(state, content)
         line = isinstance(space, LineGrid)
         if line:
             y = 0.0
+        wrapped = _checked_wrap(content, space, (-x, -y), "Recentre")
         shift = _translation_factor(space, (-x, -y))
         moved = state.with_spectrum(
             shift[:, None, None] * state.spectrum, held=(0.0, 0.0)
@@ -1980,6 +2033,7 @@ class Recentre:
             "window_shift_y": -y,
             "held_cleared_x": held[0],
             "held_cleared_y": held_y,
+            "wrapped_share": wrapped,
         }
         report = _report(
             f"Recentre(moved by ({-(held[0] + x):.6e}, {-(held_y + y):.6e}) m)",
