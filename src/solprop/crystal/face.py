@@ -358,6 +358,28 @@ class FaceMaps:
     model: FaceModel
 
 
+def _polar_factor(matrix: Float[np.ndarray, "... 2 2"]) -> Float[np.ndarray, "... 2 2"]:
+    """Return the orthogonal polar factor of real 2x2 matrices, in closed form.
+
+    ``A + sign(det A) cof A`` is the factor times the sum of the singular values, so
+    the sum loses no precision however close to singular ``A`` is: ``U V^T`` of the
+    singular-value decomposition, without one per sample. A zero matrix, which has no
+    unique factor, gives the identity.
+    """
+    a, b = matrix[..., 0, 0], matrix[..., 0, 1]
+    c, d = matrix[..., 1, 0], matrix[..., 1, 1]
+    sign = np.where(a * d < b * c, -1.0, 1.0)
+    along, across = a + sign * d, b - sign * c
+    size = np.hypot(along, across)
+    zero = size == 0.0
+    along = np.where(zero, 1.0, along) / np.where(zero, 1.0, size)
+    across = across / np.where(zero, 1.0, size)
+    factor = np.empty_like(matrix)
+    factor[..., 0, 0], factor[..., 0, 1] = along, across
+    factor[..., 1, 0], factor[..., 1, 1] = -sign * across, sign * along
+    return factor
+
+
 def face_maps(
     outside: Float[np.ndarray, "... 4 2"],
     inside: Float[np.ndarray, "... 4 2"],
@@ -417,8 +439,7 @@ def face_maps(
         entrance = np.linalg.inv(safe)
         exit_ = np.swapaxes(entrance, -1, -2)  # real: the adjoint is the transpose
     else:
-        left, _, right = np.linalg.svd(safe)
-        exit_ = left @ right
+        exit_ = _polar_factor(safe)
         entrance = np.swapaxes(exit_, -1, -2)
     zero = np.zeros_like(matrix)
     return FaceMaps(

@@ -23,6 +23,7 @@ from solprop.constants import EPS0, C
 from solprop.crystal import CrystalMedium, CrystalOrientation, forward_branches
 from solprop.crystal.branches import FLUX_FORM, berreman_matrices
 from solprop.crystal.face import (
+    _polar_factor,
     branch_vectors,
     entrance_reflection,
     face_maps,
@@ -359,3 +360,20 @@ def test_snell_per_branch_in_bbo(theta_a, azimuth):
     t_o = math.asin(math.sin(theta_a) / n_o)
     # BBO is negative: the o wave is the slow branch (root 0).
     np.testing.assert_allclose(sorted(angles), sorted([t_o, t_e]), rtol=1e-10)
+
+
+def test_the_closed_polar_factor_is_the_singular_value_one():
+    # Either sign of the determinant, singular-value ratios down to 1e-12.
+    rng = np.random.default_rng(5)
+    left, _, right = np.linalg.svd(rng.normal(size=(5000, 2, 2)))
+    small = np.logspace(-12, 0, 5000)
+    values = np.stack([np.ones(5000), small], axis=-1)
+    factor = _polar_factor((left * values[:, None, :]) @ right)
+    gram = np.swapaxes(factor, -1, -2) @ factor
+    np.testing.assert_allclose(gram, np.broadcast_to(np.eye(2), gram.shape), atol=1e-15)
+    expected = left @ right
+    assert np.any(np.linalg.det(expected) < 0) and np.any(np.linalg.det(expected) > 0)
+    # Conditioned by the sum of the singular values, not by the smaller; its sign is
+    # lost to rounding only below 1e-15.
+    np.testing.assert_allclose(factor, expected, rtol=0, atol=3e-15)
+    np.testing.assert_array_equal(_polar_factor(np.zeros((2, 2))), np.eye(2))

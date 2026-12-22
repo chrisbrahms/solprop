@@ -1004,7 +1004,7 @@ def _biaxial_plate(**options) -> LinearPlate:
 def test_the_thread_count_does_not_change_the_result(crystal, monkeypatch):
     # The blocks are the same whatever the budget: bit for bit, energies included.
     monkeypatch.setattr("solprop._process.PARALLEL_BYTES", 0)
-    monkeypatch.setattr("solprop._process.BLOCK_BYTES", 2**19)
+    monkeypatch.setattr("solprop.coupling.plate._BLOCK", 512)
     space = FreeGrid(200e-6, 16, 200e-6, 16)
     plate = _biaxial_plate()
     if crystal != "biaxial":

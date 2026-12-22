@@ -69,6 +69,7 @@ unwrapped, on the input (``wrap_share_time``, ``wrap_share_space``).
 
 import math
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -113,8 +114,13 @@ _STEP = 1e-5
 _SAMPLE_BYTES = 1024
 """The bytes counted per sample of the plate's solve (its 4x4 and 4x2 temporaries).
 
-They set the blocks of :func:`~solprop._process.parallel_rows`, 4096 samples each, and
-the size from which the solve takes the process's threads, 65536 samples.
+They set the size from which the solve takes the process's threads, 65536 samples.
+"""
+_BLOCK = 2**14
+"""Samples per block of the plate's solve.
+
+In smaller blocks the threads wait for one another between NumPy's short calls: at 4096
+samples a uniaxial plate took 1.7 times as long on eight threads.
 """
 _RANGE_FLOOR = 1e-12
 """The relative sample energy below which content out of the crystal's range drops.
@@ -161,6 +167,27 @@ def _sample_weights(state: SpatialState) -> Float[np.ndarray, "n_modes n_omega"]
     for columns in flux.chunks():
         out[columns] = weights * np.real(flux.admittance(columns))
     return flux.energy_scale * state.space.spectral_weights[:, None] * out
+
+
+def _solve_blocks[T](
+    n_rows: int, row_samples: int, solve: Callable[[slice], T]
+) -> list[T]:
+    """Call `solve` on blocks of rows, in threads for a large plane; results in order.
+
+    The blocks hold about :data:`_BLOCK` samples whatever the thread count, so that
+    the result does not depend on it.
+
+    - ``n_rows``, ``row_samples``: the rows, and the samples each holds.
+    - ``solve``: called with each block's rows; it writes only to those.
+    """
+    step = max(1, _BLOCK // max(row_samples, 1))
+    blocks = [slice(i, min(i + step, n_rows)) for i in range(0, n_rows, step)]
+    parts = parallel_rows(
+        len(blocks),
+        n_rows * row_samples * _SAMPLE_BYTES,
+        lambda some: [solve(block) for block in blocks[some]],
+    )
+    return [result for part in parts for result in part]
 
 
 @dataclass(frozen=True, eq=False)
@@ -726,7 +753,7 @@ class LinearPlate:
             return reflected, unsolved
 
         if columns.size:
-            parts = parallel_rows(columns.size, columns.size * _SAMPLE_BYTES, solve)
+            parts = _solve_blocks(columns.size, 1, solve)
             lost = math.fsum(part[0] for part in parts)
             dead += math.fsum(part[1] for part in parts)
         out = np.zeros_like(spectrum)
@@ -803,8 +830,7 @@ class LinearPlate:
                 lost = float(np.sum(energy_w * (power - np.sum(np.abs(kept) ** 2, -1))))
             return lost, dead, error_sq, norm_sq, kappa_sq
 
-        samples = rings.size * omega.size * count
-        parts = parallel_rows(rings.size, samples * _SAMPLE_BYTES, solve)
+        parts = _solve_blocks(rings.size, omega.size * count, solve)
         lost, dead, error_sq, norm_sq, kappa_sq = (
             math.fsum(column) for column in zip(*parts, strict=True)
         )
