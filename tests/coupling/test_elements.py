@@ -1078,6 +1078,26 @@ def _lobes(grid, *parts) -> SpatialState:
     return _one_bin(space, grid, np.fft.fft(field)[:, None] * np.array([1.0, 0.0]))
 
 
+def test_the_beams_radius_is_real_where_the_flux_runs_backwards(grid: EnvelopeGrid):
+    # Every column propagates forward, but the flux at some nodes is negative, and so
+    # is its variance about the centroid: the radius takes the field's own measure.
+    step = 0.5 * 2 * np.pi / (0.9 * _wave_number(grid))
+    space = LineGrid(32 * step, 64)
+    field = np.zeros((64, 2), complex)
+    at = int(np.argmin(np.abs(np.asarray(space.x))))
+    field[at : at + 2, 0] = 1.0, 0.071048
+    state = _one_bin(space, grid, np.fft.fft(field, axis=0))
+    content, x = _flux_content(state), np.asarray(space.x)
+    centroid = _centroid(state)[0]
+    assert np.sum(content) > 0
+    assert np.sum(content * (x - centroid) ** 2) < 0
+    # Two samples: |E|^2 is 1 and 0.071048^2 at x[at] and one step on.
+    share = 0.071048**2 / (1 + 0.071048**2)
+    expected = (1 - share) * (x[at] - centroid) ** 2
+    expected += share * (x[at + 1] - centroid) ** 2
+    assert _beam_offset(state)[2] == pytest.approx(math.sqrt(expected), rel=1e-9)
+
+
 def test_recentre_refuses_to_wrap_an_outer_lobe(grid: EnvelopeGrid):
     # The centroid, -0.54 mm, moved to 0 takes the second lobe to 1.44 mm, which is
     # -0.96 mm in the window: nothing in the edge band, and the centroid at -0.48 mm.

@@ -1370,30 +1370,32 @@ def _beam_offset(state: SpatialState) -> tuple[float, float, float]:
     """Return the beam's energy centroid from the path axis and its rms radius, m.
 
     The centroid is the held shift plus the window's energy centroid, weighted as
-    :class:`Recentre` weights it (each node's vector flux, :func:`_flux_content`; on a
-    radial plane the reference measure). The rms radius is the energy-weighted root mean
-    square distance from that centroid, ``sqrt(<(x - x_c)^2 + (y - y_c)^2>)``; on a
+    :class:`Recentre` weights it (each node's vector flux, :func:`_flux_content`). The
+    rms radius is the root mean square distance from that centroid,
+    ``sqrt(<(x - x_c)^2 + (y - y_c)^2>)``, weighted by the reference measure
+    (:func:`_state_content`): the flux can be negative where waves interfere, and its
+    variance too, while the radius is only the scale an offset is compared with. On a
     line plane (uniform in y) only x enters it. A radial plane's centroid is on the
     axis; a zero field gives zeros.
 
     - Returns: ``(x_c, y_c, rms)`` in m, the centroid in the plane's own axes.
     """
-    radial = isinstance(state.space, RadialGrid)
-    content = _state_content(state) if radial else _flux_content(state)
+    content = _state_content(state)
     total = float(np.sum(content))
-    if total <= 0:
+    if total == 0:
         return 0.0, 0.0, 0.0
     x, y = _nodes(state.space)
     if isinstance(state.space, RadialGrid):
         return 0.0, 0.0, math.sqrt(float(content @ (x * x)) / total)
-    x_c = float(content @ x) / total
-    y_c = 0.0 if isinstance(state.space, LineGrid) else float(content @ y) / total
+    x_c, y_c = _centroid(state)
     spread = (x - x_c) ** 2
-    if not isinstance(state.space, LineGrid):
+    if isinstance(state.space, LineGrid):
+        y_c = 0.0
+    else:
         spread = spread + (y - y_c) ** 2
     held = _held(state)
-    square = max(float(content @ spread) / total, 0.0)
-    return held[0] + x_c, held[1] + y_c, math.sqrt(square)
+    rms = math.sqrt(float(content @ spread) / total)
+    return held[0] + x_c, held[1] + y_c, rms
 
 
 def _vector(value: tuple[float, float], scale: float, unit: str) -> str:
