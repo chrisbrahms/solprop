@@ -893,6 +893,39 @@ def _state_content(state: SpatialState) -> Float[np.ndarray, " n_nodes"]:
     return _node_content(state.space, state.grid, index, field)
 
 
+def _flux_content(state: SpatialState) -> Float[np.ndarray, " n_nodes"]:
+    r"""Return a Cartesian state's axial energy flux at each node, up to a constant.
+
+    ``Re(E x H*)_z``, whose sum over the nodes is the plane's vector flux (SEP 62
+    section 4.2). Each column's magnetic field, turned a quarter, is ``Y_s E_s + Y_p
+    E_q`` with the complex ``Y_s = c k_z / omega`` and ``Y_p = Y_s + (c q / omega)^2 /
+    Y_s``; the product with ``E`` is taken at the nodes. It may be slightly negative
+    where waves interfere. A column without flux in a lossless medium gives no magnetic
+    field here.
+    """
+    space, grid = cast("FreeGrid", state.space), state.grid
+    spectrum, flux = state.spectrum, _flux(state)
+    k_x, k_y = np.tile(space.k_x, space.n_y), np.repeat(space.k_y, space.n_x)
+    # omega (Y_p - Y_s) / c is q^2 / k_z: the factor q^2 turns the unit vectors into q.
+    axis = np.stack([k_x, k_y], axis=1)[:, : state.n_pol, None]
+    magnetic = np.empty_like(spectrum)
+    for columns in flux.chunks():
+        admittance = flux.admittance(columns)
+        scaled = admittance * (grid.omega / C) ** 2
+        extra = np.divide(
+            1.0, scaled, out=np.zeros_like(scaled), where=np.real(admittance) > 0
+        )
+        field, q = spectrum[columns], axis[columns]
+        along = np.sum(q * field, axis=1)
+        # The stored spectrum is the conjugate of the optics one, so its Y is too.
+        magnetic[columns] = np.conj(admittance)[:, None] * field + (
+            (np.conj(extra) * along)[:, None] * q
+        )
+    weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)
+    density = np.real(np.conj(_to_field(space, spectrum)) * _to_field(space, magnetic))
+    return space.spatial_weights * np.sum(weights * np.sum(density, axis=1), axis=1)
+
+
 def _checked_wrap(
     content: Float[np.ndarray, " n_nodes"],
     space: FreeGrid,
@@ -1337,20 +1370,18 @@ def _beam_offset(state: SpatialState) -> tuple[float, float, float]:
     """Return the beam's energy centroid from the path axis and its rms radius, m.
 
     The centroid is the held shift plus the window's energy centroid, weighted as
-    :class:`Recentre` weights it (each node's reference-measure content summed over
-    the components and the bins). The rms radius is the energy-weighted root mean
+    :class:`Recentre` weights it (each node's vector flux, :func:`_flux_content`; on a
+    radial plane the reference measure). The rms radius is the energy-weighted root mean
     square distance from that centroid, ``sqrt(<(x - x_c)^2 + (y - y_c)^2>)``; on a
     line plane (uniform in y) only x enters it. A radial plane's centroid is on the
     axis; a zero field gives zeros.
 
     - Returns: ``(x_c, y_c, rms)`` in m, the centroid in the plane's own axes.
     """
-    index = np.real(_index(state.medium, state.grid))
-    content = _node_content(
-        state.space, state.grid, index, _to_field(state.space, state.spectrum)
-    )
+    radial = isinstance(state.space, RadialGrid)
+    content = _state_content(state) if radial else _flux_content(state)
     total = float(np.sum(content))
-    if total == 0:
+    if total <= 0:
         return 0.0, 0.0, 0.0
     x, y = _nodes(state.space)
     if isinstance(state.space, RadialGrid):
@@ -1361,7 +1392,8 @@ def _beam_offset(state: SpatialState) -> tuple[float, float, float]:
     if not isinstance(state.space, LineGrid):
         spread = spread + (y - y_c) ** 2
     held = _held(state)
-    return held[0] + x_c, held[1] + y_c, math.sqrt(float(content @ spread) / total)
+    square = max(float(content @ spread) / total, 0.0)
+    return held[0] + x_c, held[1] + y_c, math.sqrt(square)
 
 
 def _vector(value: tuple[float, float], scale: float, unit: str) -> str:
@@ -1926,21 +1958,15 @@ class Alignment:
         return ElementResult(moved, report)
 
 
-def _centroid(
-    state: SpatialState, content: Float[np.ndarray, " n_nodes"] | None = None
-) -> tuple[float, float]:
+def _centroid(state: SpatialState) -> tuple[float, float]:
     """Return the energy centroid of a Cartesian state in its window, m.
 
-    The reference-measure content of each node (index-weighted, summed over the
-    components and the bins), as :func:`_edge_share` reads it; ``(0, 0)`` for a
-    zero field.
-
-    - ``content``: :func:`_state_content` of the state, when it is at hand.
+    Each node weighs by its vector flux (:func:`_flux_content`), summed over the bins;
+    ``(0, 0)`` for a field without flux.
     """
-    if content is None:
-        content = _state_content(state)
+    content = _flux_content(state)
     total = float(np.sum(content))
-    if total == 0:
+    if total <= 0:
         return 0.0, 0.0
     x, y = _nodes(state.space)
     return float(content @ x) / total, float(content @ y) / total
@@ -1950,7 +1976,8 @@ def _centroid(
 class Recentre:
     """An ideal realignment: the beam moved rigidly onto the path axis.
 
-    The field is translated by minus its energy centroid in the window, exactly in
+    The field is translated by minus its energy centroid in the window (that of the
+    vector flux, ``Re(E x H*)_z`` at each node), exactly in
     the periodic DFT representation (as :class:`Alignment`'s displacement), and the
     held shift is cleared, so the beam's energy centroid sits on the plane's path
     axis whether the shift was held in the window or out of it: the output does not
@@ -2015,12 +2042,11 @@ class Recentre:
                 ),
             )
         space = state.space
-        content = _state_content(state)
-        x, y = _centroid(state, content)
+        x, y = _centroid(state)
         line = isinstance(space, LineGrid)
         if line:
             y = 0.0
-        wrapped = _checked_wrap(content, space, (-x, -y), "Recentre")
+        wrapped = _checked_wrap(_state_content(state), space, (-x, -y), "Recentre")
         shift = _translation_factor(space, (-x, -y))
         moved = state.with_spectrum(
             shift[:, None, None] * state.spectrum, held=(0.0, 0.0)

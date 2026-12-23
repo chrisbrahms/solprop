@@ -27,9 +27,11 @@ from solprop.coupling.elements import (
     ThinLens,
     TransmissionMask,
     _apply_screen,
+    _beam_offset,
     _centroid,
     _delay_crossing,
     _flux,
+    _flux_content,
     _inner_bounds,
     _sample_energy,
     _spatial_crossing,
@@ -1006,6 +1008,66 @@ def test_a_scalar_plane_stays_scalar_through_a_perfect_conductor(beam: BeamFacto
 
 
 # ------------------------------------------- SEP 62 section 4.8: deliberate moves
+
+
+def _node_poynting(space, grid, field, index) -> np.ndarray:
+    """Return Re(E x H*)_z at each node, from the plane waves' k and k x E, unscaled."""
+    k = _wave_number(grid)
+    q_x, q_y = np.tile(space.k_x, space.n_y), np.repeat(space.k_y, space.n_x)
+    # As in _poynting; the wave of column q is exp(i q r), from the stored conjugate.
+    q_x, q_y, e = -q_x, -q_y, np.conj(field)
+    k_z = np.sqrt((index * k) ** 2 - q_x**2 - q_y**2 + 0j)
+    e_z = -(q_x * e[:, 0] + q_y * e[:, 1]) / k_z
+    h_x, h_y = q_y * e_z - k_z * e[:, 1], k_z * e[:, 0] - q_x * e_z
+
+    def nodes(spectrum):
+        grid_shape = np.conj(spectrum).reshape(space.n_y, space.n_x)
+        return np.conj(np.fft.ifft2(grid_shape)).ravel()
+
+    e_x, e_y, h_x, h_y = (nodes(one) for one in (e[:, 0], e[:, 1], h_x, h_y))
+    return np.real(e_x * np.conj(h_y) - e_y * np.conj(h_x))
+
+
+@pytest.mark.parametrize("index", [1.0, 1.5 + 0.5j])
+@pytest.mark.parametrize("space", V28_SPACES)
+def test_the_centroid_is_the_poynting_vectors(space, index, grid: EnvelopeGrid):
+    medium = SpatialMedium(material=index)
+    state = _random_columns(space, grid, np.random.default_rng(5))
+    carrier = int(np.argmin(np.abs(grid.omega - grid.omega0)))
+    state = _one_bin(space, grid, state.spectrum[:, :, carrier], medium)
+    expected = _node_poynting(space, grid, state.spectrum[:, :, carrier], index)
+    got = _flux_content(state)
+    size = float(np.sum(np.abs(expected)))
+    np.testing.assert_allclose(
+        got / np.sum(got),
+        expected / np.sum(expected),
+        rtol=1e-9,
+        atol=1e-12 * size / float(np.sum(expected)),
+    )
+
+
+def test_recentre_weighs_oblique_p_and_s_packets_by_their_flux(grid: EnvelopeGrid):
+    # Two packets at 30 deg and +-a with equal |E_perp|^2, one p and one s: their fluxes
+    # are as 1 / cos^2(theta) = 4/3: the energy centroid lies a / 7 towards the p one.
+    space = LineGrid(200e-6, 1024)
+    x, a = np.asarray(space.x), 80e-6
+    k = _wave_number(grid)
+    column = int(np.argmin(np.abs(np.asarray(space.k_x) - 0.5 * k)))
+    wave = float(np.asarray(space.k_x)[column])
+    ratio = 1.0 / (1.0 - (wave / k) ** 2)
+    packets = [
+        np.fft.fft(np.exp(-(((x - at) / 20e-6) ** 2) + 1j * wave * x)) for at in (a, -a)
+    ]
+    state = _one_bin(space, grid, np.stack(packets, axis=1))
+    expected = a * (ratio - 1.0) / (ratio + 1.0)
+    assert ratio == pytest.approx(4 / 3, rel=1e-2)
+    assert _centroid(state)[0] == pytest.approx(expected, rel=2e-3)
+    assert _beam_offset(state)[0] == pytest.approx(expected, rel=2e-3)
+    result = Recentre().apply(state)
+    assert result.report.diagnostics["recentred_x"] == pytest.approx(
+        -expected, rel=2e-3
+    )
+    assert abs(_centroid(result.state)[0]) < 1e-12
 
 
 def _lobes(grid, *parts) -> SpatialState:
