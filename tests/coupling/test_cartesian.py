@@ -1,0 +1,208 @@
+# SPDX-FileCopyrightText: 2026 John C. Travers and contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""A radial plane on a Cartesian grid (SEP 62, V30).
+
+The reference is independent of the conversion: the same beam built on the Cartesian
+grid by the package's beam builder, or a closed-form field sampled at the nodes.
+Tolerances are set by the radial transform's truncation and the light the two grids cut,
+stated at each test.
+"""
+
+import dataclasses
+
+import numpy as np
+import pytest
+from scipy.special import erf
+
+from solprop.constants import C
+from solprop.coupling import (
+    FieldPlane,
+    FreeSpace,
+    PlaneGeometry,
+    PlaneReference,
+    ThinLens,
+    to_cartesian,
+    transport,
+)
+from solprop.exceptions import CouplingError
+from solprop.grid import EnvelopeGrid, FieldGrid, FreeGrid, LineGrid, RadialGrid
+from solprop.pulses import GaussianPulse, SpatialPulse
+from solprop.spatial import SpatialMedium
+
+GLASS = SpatialMedium(1.45)
+WAIST = 40e-6
+RADIAL = RadialGrid(300e-6, 96)
+SQUARE = FreeGrid(200e-6, 64, 200e-6, 64)
+PULSE = GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=1e-6)
+LIMITS = (600e-9, 1.2e-6)
+
+
+def _grid(kind="envelope"):
+    maker = EnvelopeGrid if kind == "envelope" else FieldGrid
+    return maker.from_limits(1.0, 800e-9, LIMITS, 2e-13)
+
+
+def _plane(space, grid=None, *, waist=WAIST, jones=(1.0 + 0j,), medium=GLASS):
+    return FieldPlane.from_pulse(
+        SpatialPulse(PULSE, waist, jones=jones),
+        _grid() if grid is None else grid,
+        PlaneGeometry(0.0),
+        space=space,
+        medium=medium,
+    )
+
+
+def _departure(plane, reference):
+    return np.linalg.norm(plane.samples - reference.samples) / np.linalg.norm(
+        reference.samples
+    )
+
+
+@pytest.mark.parametrize("kind", ["envelope", "field"])
+@pytest.mark.parametrize(
+    "space",
+    [
+        SQUARE,
+        FreeGrid(200e-6, 63, 200e-6, 63),  # odd: no node on the axis
+        FreeGrid(180e-6, 48, 220e-6, 80),  # unequal windows and spacings
+        FreeGrid(170e-6, 64, 170e-6, 64, 0.2),  # room for a collar
+    ],
+)
+@pytest.mark.parametrize("jones", [(1.0 + 0j,), (0.6 + 0j, 0.8j)])
+def test_a_gaussian_is_the_beam_built_on_the_cartesian_grid(kind, space, jones):
+    # The beam at the smallest window edge, 4.25 waists, is exp(-18) = 1.4e-8, which
+    # the Cartesian DFT wraps and the Hankel integral does not: 1e-7 allowed.
+    grid = _grid(kind)
+    moved, report = to_cartesian(_plane(RADIAL, grid, jones=jones), space)
+    reference = _plane(space, grid, jones=jones)
+    assert _departure(moved, reference) < 1e-7
+    assert (moved.units, moved.kind) == (reference.units, reference.kind)
+    assert moved.basis.identity == reference.basis.identity
+    # The radial measure is the azimuthal mean of the Cartesian one: the quadratures of
+    # one smooth beam agree far below its tails' share.
+    assert report.energy_out == pytest.approx(report.energy_in, rel=1e-12)
+    assert max(report.window_loss, report.band_loss) < 1e-12
+
+
+def _structured(space, grid):
+    """A ring and a curved, frequency-dependent core, sampled at a grid's nodes."""
+    r = np.asarray(space.r)[:, None]
+    omega = np.where(grid.active_mask, grid.omega, grid.omega0)[None, :]
+    detuning = (omega - grid.omega0) / (0.1 * grid.omega0)
+    width = WAIST * grid.omega0 / omega
+    core = np.exp(-((r / width) ** 2) * (1 + 1.5j))
+    ring = 0.4j * (r / WAIST) ** 4 * np.exp(-2.0 * (r / WAIST) ** 2 + 0.7j * detuning)
+    field = 1e9 * (core + ring) * np.exp(-(detuning**2)) * grid.active_mask
+    return FieldPlane.from_samples(
+        field[:, None, :],
+        grid,
+        PlaneGeometry(0.0),
+        exterior="zero",
+        space=space,
+        medium=GLASS,
+    )
+
+
+def test_a_structured_beam_is_its_samples_at_the_cartesian_nodes():
+    # Off-axis structure, a curved front and a width that varies with frequency, as a
+    # broadened beam has. Tails at the window as for the Gaussian.
+    grid = _grid()
+    moved, report = to_cartesian(_structured(RADIAL, grid), SQUARE)
+    assert _departure(moved, _structured(SQUARE, grid)) < 1e-6
+    assert report.energy_out == pytest.approx(report.energy_in, rel=1e-10)
+
+
+def test_conversion_commutes_with_a_lens_and_free_space():
+    # The same optics on either side of the conversion: the lens curves the front and
+    # the gap moves the focus, so a wrong phase, sign or scale of any column shows. The
+    # lens is sampled at other nodes, with an error set by the tails at the edge.
+    optics = [ThinLens(20e-3, model_error=0.01), FreeSpace(5e-3, GLASS)]
+    plane = _plane(RADIAL)
+    first, _ = to_cartesian(transport(plane, optics)[0], SQUARE)
+    second, _ = transport(to_cartesian(plane, SQUARE)[0], optics)
+    assert _departure(first, second) < 1e-6
+    assert first.reference == second.reference
+    assert first.geometry == second.geometry
+
+
+def test_conversion_keeps_the_plane_around_the_field():
+    plane = dataclasses.replace(
+        _plane(RADIAL),
+        reference=PlaneReference(0.3, 2e-13),
+        geometry=PlaneGeometry(0.02, origin=(1e-3, 0.0, 0.02)),
+    )
+    moved, _ = to_cartesian(plane, SQUARE)
+    assert moved.reference == plane.reference
+    assert moved.geometry == plane.geometry
+    assert moved.medium == plane.medium
+    assert moved.provenance.history[-1].startswith("to_cartesian")
+    assert moved.energy() == pytest.approx(plane.energy(), rel=1e-12)
+
+
+def test_light_outside_the_window_is_measured_and_refused():
+    # The share of a Gaussian's flux outside a centred square of half-width a is
+    # 1 - erf(sqrt(2) a / w)^2. The radial rule sums across the arcs' kink at r = a, an
+    # error that falls with the node spacing: 3 % of the share at 96 nodes, 0.3 % at
+    # 384.
+    plane = _plane(RadialGrid(300e-6, 384))
+    half = 1.2 * WAIST
+    small = FreeGrid(half, 32, half, 32)
+    expected = 1 - erf(np.sqrt(2) * 1.2) ** 2
+    with pytest.raises(CouplingError, match="outside the Cartesian window"):
+        to_cartesian(plane, small)
+    _, report = to_cartesian(plane, small, tolerance=0.1)
+    assert report.window_loss == pytest.approx(expected, rel=1e-2)
+
+
+def test_waves_beyond_the_band_are_measured_and_left_out():
+    # |E(kappa)|^2 = exp(-(kappa w)^2 / 2), so the share outside a square of
+    # half-width K is 1 - erf(K w / sqrt(2))^2, the flux's cos(theta) within 1e-3 of
+    # one here. The kink again: 1.2 % of the share at this radial spacing in kappa.
+    plane = _plane(RadialGrid(1200e-6, 384))
+    coarse = FreeGrid(200e-6, 10, 200e-6, 10)
+    band = np.pi / 40e-6
+    expected = 1 - erf(band * WAIST / np.sqrt(2)) ** 2
+    with pytest.raises(CouplingError, match="beyond the Cartesian grid's band"):
+        to_cartesian(plane, coarse, tolerance=1e-4)
+    _, report = to_cartesian(plane, coarse, tolerance=0.1)
+    assert report.band_loss == pytest.approx(expected, rel=4e-2)
+    # Left out, not folded back: the energy falls by about the share.
+    assert report.energy_out < report.energy_in
+
+
+def test_a_weak_wing_lost_to_the_window_shows_in_its_own_share():
+    # A broadened seed: 1e-6 of the energy near 650 nm in a beam four times wider. The
+    # total passes the budget; the wing's own share says that it is mostly cut.
+    grid = _grid()
+    plane = _plane(RADIAL)
+    wing = _plane(RADIAL, waist=4 * WAIST)
+    blue = grid.omega > 2 * np.pi * C / 700e-9
+    samples = np.where(blue, 0.0, plane.samples)
+    chosen = np.where(blue, wing.samples, 0.0)
+    scale = np.sum(np.abs(samples) ** 2) / np.sum(np.abs(chosen) ** 2)
+    mixed = dataclasses.replace(plane, samples=samples + chosen * np.sqrt(1e-6 * scale))
+    window = FreeGrid(120e-6, 48, 120e-6, 48)
+    _, report = to_cartesian(mixed, window)
+    is_blue = report.omega > 2 * np.pi * C / 700e-9
+    assert report.window_loss < 1e-5
+    # 1 - erf(sqrt(2) 120 / 160)^2 = 0.25 for the untruncated wing.
+    occupied = report.window_spectrum[is_blue] > 0
+    assert np.any(occupied)
+    np.testing.assert_allclose(
+        report.window_spectrum[is_blue][occupied], 0.25, rtol=0.1, atol=0.0
+    )
+
+
+def test_what_cannot_be_converted_is_refused():
+    plane = _plane(RADIAL)
+    with pytest.raises(CouplingError, match="takes a radial plane"):
+        to_cartesian(_plane(SQUARE), SQUARE)
+    with pytest.raises(CouplingError, match="uniform in y"):
+        to_cartesian(plane, LineGrid(200e-6, 64))
+    with pytest.raises(CouplingError, match="share"):
+        to_cartesian(plane, SQUARE, tolerance=1.0)
+    held = dataclasses.replace(plane, geometry=PlaneGeometry(0.0, held=(1e-6, 0.0)))
+    with pytest.raises(CouplingError, match="holds no shift"):
+        to_cartesian(held, SQUARE)

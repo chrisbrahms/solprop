@@ -253,7 +253,8 @@ class PlaneLaunch:
         if not isinstance(plane, FieldPlane) or plane.kind != "cartesian":
             msg = (
                 "a crystal launches a Cartesian (or line) field plane through its "
-                f"entrance face, got {plane!r}"
+                f"entrance face, got {plane!r}; a radial plane is first put on the "
+                "run's grid with solprop.coupling.to_cartesian"
             )
             raise CrystalError(msg)
         if plane.medium is None:

@@ -33,8 +33,10 @@ from solprop.coupling import (
     CouplingModel,
     FieldPlane,
     FreeSpace,
+    PlaneGeometry,
     ThinLens,
     couple,
+    to_cartesian,
     transport,
 )
 from solprop.coupling.remap import regrid
@@ -49,11 +51,12 @@ from solprop.driver import Simulation, SimulationSettings
 from solprop.driver.routes.crystal import CrystalSpec
 from solprop.exceptions import (
     CouplingError,
+    CrystalError,
     OutputError,
     ProcessingError,
     TranslationError,
 )
-from solprop.grid import FieldGrid, FreeGrid, LineGrid
+from solprop.grid import FieldGrid, FreeGrid, LineGrid, RadialGrid
 from solprop.output import MemoryOutput
 from solprop.output.metadata import RunMetadata
 from solprop.physdata import OptmatGlass
@@ -350,6 +353,68 @@ def test_exit_plane_enters_a_crystal_of_another_cut_and_a_far_field():
     beta1 = _beta1(second)
     assert final.reference.delay == pytest.approx(
         plane.reference.delay + beta1 * 100e-6, rel=1e-12
+    )
+
+
+def _launched(plane):
+    """The launch state of a plane in a BBO run on the Cartesian grid, not run."""
+    simulation = Simulation.from_crystal(
+        BBO_GRID,
+        CARTESIAN,
+        _bbo(),
+        CrystalOrientation.from_wave_normal(math.radians(40.0), math.radians(30.0)),
+        CrystalLaunch.plane(plane, model="fresnel"),
+        thresholds=THRESHOLDS,
+        settings=SimulationSettings(
+            backend="numpy_ref", controller=PIController(rtol=1e-6, atol=0.0)
+        ),
+        mask_warning=None,
+        frame=CrystalFrame.branch("slow", wavelength=800e-9),
+        absorber=False,
+        spatial_absorber=False,
+        launch_budget=1e-3,
+    )
+    return _spec(simulation).launch_state
+
+
+def _air_plane(space, jones):
+    pulse = GaussianPulse(wavelength=800e-9, fwhm=40e-15, energy=1e-6)
+    return FieldPlane.from_pulse(
+        SpatialPulse(pulse, 50e-6, jones=jones),
+        BBO_GRID,
+        PlaneGeometry(0.0),
+        space=space,
+        medium=AIR,
+    )
+
+
+@pytest.mark.parametrize("jones", [(1.0 + 0j,), (0.6 + 0j, 0.8j)])
+def test_a_radial_plane_enters_a_crystal_through_the_cartesian_grid(jones):
+    # V30: a radial beam put on the crystal's grid launches the state of the same beam
+    # built there, through a crystal cut off its principal planes. The reference samples
+    # the beam at nodes 20 um apart, which folds back its spectrum beyond the band edge,
+    # exp(-(pi w / 2 dx)^2) = 2e-7 of the peak; the conversion leaves it out.
+    radial = _air_plane(RadialGrid(400e-6, 96), jones)
+    with pytest.raises(CrystalError, match="to_cartesian"):
+        CrystalLaunch.plane(radial, model="fresnel")
+    moved, _ = to_cartesian(radial, CARTESIAN)
+    realised = _launched(moved)
+    reference = _launched(_air_plane(CARTESIAN, jones))
+    assert _relative(np.asarray(reference.state), np.asarray(realised.state)) < 1e-6
+    # The account is the vector flux, which the radial plane's measure is the mean of.
+    assert realised.external[0].before == pytest.approx(
+        to_cartesian(radial, CARTESIAN)[1].energy_in, rel=1e-6
+    )
+
+
+def test_a_scalar_plane_is_launched_polarised_along_its_x_axis():
+    # Section 4.2: one stored component is E_x, so the launch is the two-component
+    # plane's with E_y = 0, exactly: the same samples beside zeros.
+    scalar = _air_plane(CARTESIAN, (1.0 + 0j,))
+    both = _air_plane(CARTESIAN, (1.0 + 0j, 0j))
+    assert (scalar.samples.shape[1], both.samples.shape[1]) == (1, 2)
+    np.testing.assert_array_equal(
+        np.asarray(_launched(scalar).state), np.asarray(_launched(both).state)
     )
 
 

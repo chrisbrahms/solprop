@@ -658,12 +658,6 @@ def _refuse_plane(
             "the run on the plane's grid"
         )
         raise TranslationError(msg)
-    if launched.samples.shape[1] != 2:
-        msg = (
-            "the field plane holds one polarisation component; a crystal launch "
-            "needs both transverse components (E_x, E_y)"
-        )
-        raise TranslationError(msg)
 
 
 def _from_plane(
@@ -697,11 +691,13 @@ def _from_plane(
     outside = cast("SpatialMedium", plane.medium)
     omega = np.asarray(grid.omega, dtype=np.float64)
     relative = plane.reference.minus(origin)
-    _refuse_delay(np.asarray(plane.samples), relative.delay, grid)
+    samples = np.asarray(plane.samples)
+    if samples.shape[1] == 1:
+        # A scalar plane is polarised along its own x axis (SEP 62 section 4.2).
+        samples = np.concatenate([samples, np.zeros_like(samples)], axis=1)
+    _refuse_delay(samples, relative.delay, grid)
     shift = relative.factor(omega)
-    field = fourier.spectrum_to_internal(
-        np.asarray(plane.samples) * shift[None, None, :], kind=grid.kind
-    )
+    field = fourier.spectrum_to_internal(samples * shift[None, None, :], kind=grid.kind)
     move = _lateral(plane.geometry, axis, space)
     field = _translated(field, move, grid, space, plane)
     index = outside_index(outside, grid)

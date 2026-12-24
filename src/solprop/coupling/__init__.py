@@ -32,6 +32,7 @@ installing a launch is :meth:`solprop.driver.simulation.Simulation.with_input`. 
 manual page is ``docs/guide/workflows/coupling.md``.
 """
 
+from solprop.coupling.cartesian import CartesianReport, to_cartesian
 from solprop.coupling.coupler import (
     AdmissionItem,
     CouplingReport,
@@ -110,6 +111,7 @@ __all__ = [
     "Aperture",
     "BasisChange",
     "Calibration",
+    "CartesianReport",
     "CouplingLaunch",
     "CouplingModel",
     "CouplingReport",
@@ -150,5 +152,6 @@ __all__ = [
     "reference_at",
     "regrid",
     "space_record",
+    "to_cartesian",
     "transport",
 ]
