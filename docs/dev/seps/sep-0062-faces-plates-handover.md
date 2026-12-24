@@ -86,7 +86,7 @@ of this SEP each needs.
 | Crystal → crystal, shared grid | Sampled launch, or exit and entrance | Plane wave, line, Cartesian |
 | Crystal → optics → crystal | Exit, line or Cartesian `transport`, input port | Line, Cartesian |
 | Crystal → plate → crystal | Exit, plate, input port | Line, Cartesian |
-| Free-space plate run → crystal | Input port with a face | Cartesian (a radial run needs Q11) |
+| Free-space plate run → crystal | Input port with a face; for a radial run, `to_cartesian` (§5.5) | Cartesian, from a radial or Cartesian run |
 | Crystal → fibre | Exit, `transport`, `couple` | Cartesian |
 
 **In scope.**
@@ -101,6 +101,8 @@ of this SEP each needs.
   a field plane outside.
 - A linear plate element, isotropic or birefringent, tilted.
 - Line-grid planes in `transport` for the elements of §5.5.
+- A radial plane put on a Cartesian grid (§4.8, §5.5), so that an axisymmetric run can
+  feed a crystal.
 - The crystal route's input port, and a crystal run that starts from a field plane,
   exempt from SEP 8's product box (§4.8).
 - The identity key of the realised launch (#1028, item 6), and where an energy request
@@ -120,8 +122,7 @@ of this SEP each needs.
 - A physically tilted face on a nonlinear crystal run: a crystal run's faces are normal
   to its laboratory $z$. A tilted crystal is a crystal whose beams arrive at an external
   angle.
-- An exact rotation of a field plane onto a tilted beam's own axis, and a
-  radial-to-Cartesian regrid (Q11).
+- An exact rotation of a field plane onto a tilted beam's own axis (Q11).
 - Elements with non-parallel faces: single wedges and prisms such as Wollaston and
   Rochon prisms, which send each polarisation in its own direction and so mix the
   columns of a plane; faces between two crystals of different orientation; and wedge
@@ -212,7 +213,7 @@ crystal interface solver. SEP 8 §2.4 then deferred it to #955. This SEP takes i
 - [#955](https://github.com/LupoLab/solprop/issues/955), the crystal's faces: fixed by
   Phases 1, 2, 5 and 6.
 - [#1018](https://github.com/LupoLab/solprop/issues/1018), chaining crystal runs: fixed
-  by Phases 1 to 4, apart from the radial-to-Cartesian regrid of its fourth piece (Q11).
+  by Phases 1 to 4.
 - [#1028](https://github.com/LupoLab/solprop/issues/1028), item 6, the identity key of
   the realised launch: fixed by Phase 1. Item 2, peak- and average-power launches, will
   follow the placement fixed here. Items 1, 3, 4, 5, 7, 8 and 9 stay in #1028.
@@ -1499,6 +1500,49 @@ share (measured in the prototype: a share of $1.49\times10^{-9}$ gave a departur
 $3.87\times10^{-5}$, 3900 times the step tolerance); with it, V11 holds to the step
 tolerance.
 
+**From a radial run into a crystal.** White-light seeding of an OPA is the case in mind:
+self-focusing, ionisation and broadening in a plate keep the beam's symmetry and need a
+fine grid, which is cheap in one radial dimension and may be out of reach in two. A
+crystal has no such symmetry and its route needs a Cartesian grid. The radial plane is
+therefore converted once, between the runs. The two-dimensional Fourier transform of an
+axisymmetric field depends on $|\boldsymbol\kappa|$ alone and is its Hankel transform, so
+each Cartesian column takes
+
+$$
+\tilde E(\boldsymbol\kappa)=2\pi\int_0^RE(\rho)\,J_0(|\boldsymbol\kappa|\rho)\,\rho\,d\rho
+\approx\sum_n w_n\,E(\rho_n)\,J_0(|\boldsymbol\kappa|\rho_n),
+$$
+
+with the radial grid's own nodes and area weights $w_n$, over the cell area and with the
+phase of the first node (§4). At the radial grid's own wavenumbers the sum is $2\pi$ times
+its stored spectrum, whose convention leaves the factor out. Between them it is as accurate as
+the grid's quadrature, $10^{-15}$ of the peak for a Gaussian that its grid holds. A column beyond the
+radial grid's band is zero. The rule is applied to each component of $\mathbf E_\perp$:
+the radial measure of §4.2 is the azimuthal mean of the Cartesian vector flux of that
+same field, so the energy is kept with no factor to choose.
+
+A spectral sum is preferred to interpolating onto the nodes because it cannot alias: a
+wave beyond the Cartesian band is left out, not folded back to another angle. The two
+things the Cartesian grid cannot hold are measured on the radial plane first, from the
+fraction of each circle that lies outside a centred rectangle: the field outside the
+window's requested half-widths, in the edge check's measure, and the energy beyond the
+band. Either is refused above a tolerance, $10^{-4}$ by default as for the other moves of
+this section. Both are also given per frequency, since the useful seed may hold a small
+share of a white-light pulse's energy: a loss of all of it can pass a test of the total.
+Filtering out the driving pulse first, as on the bench, makes the total mean what it says.
+
+The order on the bench is also the cheap one: exit the plate through a normal-incidence
+`PlanarInterface`, collimate or image with lenses and `FreeSpace` on the radial plane, and
+convert last, where the beam has the size and divergence the crystal's grid is built for.
+The beam is axisymmetric until then, so tilted elements come after the conversion. The
+crystal run needs the plane's temporal lattice; `regrid` moves it, and is cheapest on the
+radial plane. A radial run is usually scalar, and a scalar plane is polarised along its $x$ axis
+(§4.2): the crystal launch reads it as $(E_x,0)$, and a `PolarisationTransform` turns it.
+
+A line grid is refused: a round beam is not uniform in $y$, and its energy in J has no
+counterpart in J/m. The reverse, a Cartesian plane onto a radial grid, would discard
+every azimuthal order but one and is not offered.
+
 **Energy across a hand-over.** Five readings of the energy meet along one hand-over: the
 crystal's equal-flux branch energy, the exit report's vector flux, the exit plane's SEP 34
 per-component metric, a plate's report in the per-component metric, and the entrance
@@ -1728,6 +1772,13 @@ far = transport(plane, [FreeSpace(0.5, SpatialMedium(air), output=far_grid,
   on any grid. The report gives the energy taken as the element's specified loss. It is
   passive, as every element is: a sampled field is scaled up only by its samples, for
   example to match a measured energy, and that is the caller's statement about the data.
+- `to_cartesian(plane, space, *, tolerance=1e-4)`: a radial plane on the `FreeGrid`
+  `space` (§4.8). Like `regrid`, its counterpart in time, it is a function that returns
+  the new plane and a report, not an element, since it changes the representation and
+  not the light. The reference, geometry, medium and polarisation components are kept, and
+  the plane's history records the conversion. The report gives the energy on both sides,
+  the share outside the window and the share beyond the band, each in total and per
+  frequency, to the radial quadrature (a few per cent of the share).
 - `Recentre()`: moves the beam rigidly so that its energy centroid, over all frequencies
   and both polarisation components, lies at the window centre, and sets the held shift to
   zero, so that the beam lies on the plane's path axis (§4.7,
@@ -1861,6 +1912,9 @@ Each with an error that names it:
   plane with a held shift, or with a centre off the axis (§5.5);
 - an `Attenuator` whose transmission is not finite or lies outside $[0,1]$ at any
   frequency of the band (§5.5);
+- `to_cartesian` of a plane that is not radial or carries no medium, onto a line grid, or
+  with more than its tolerance outside the window or beyond the band (§4.8); a radial plane
+  given to a crystal launch, with `to_cartesian` named as the remedy;
 - `exit` missing on a crystal file, and `exit` on any other file;
 - a lossy outside medium, or one that varies along $z$;
 - content of a plate's plane outside the plate crystal's model range, above $10^{-12}$
@@ -2184,6 +2238,12 @@ peak above the crystal run's own (9.4 to 10.7 GB); these times precede the close
 polar factor, which the reflectionless face shares. Tiling the face's samples, as SEP 8's
 branch solve tiles its own, would bound the face's memory on larger grids.
 
+**The radial conversion.** One Bessel function per distinct $|\boldsymbol\kappa|$ and
+radial node, and one matrix product. From 512 radial nodes and 384 frequency bins it took
+0.3 s onto $128^2$ columns and 1.2 s onto $256^2$, with a peak of 4.6 GB for a plane of
+0.4 GB, again from full-size copies. In the comparison of V30 at $96^2$ columns the glass
+run took 0.9 s on the radial grid and 5.6 s on the Cartesian one.
+
 #### 6.9 Expected size
 
 **Measured in the prototype**, as lines added (source with its docstrings, about half of
@@ -2196,6 +2256,7 @@ it docstrings; tests), inside the package:
 | Product-box exemption (Phase 4) | about 40 | replaced two tests by one | — |
 | Linear plate (Phase 3) | 922 | 840 | Biaxial tests, a test of Fresnel faces on radial planes |
 | Line planes in `transport` (Phase 2) | 82 | 287 | The `"slit"` shape, `ThinLens(axis=)`, the `Outcouple` refusal and `FieldPlane.from_analytic` on a line, estimated at 30 to 60 source and 40 to 80 test lines |
+| Radial plane to a Cartesian grid (Phase 4) | 275 | 275 | — |
 | Laboratory positions and re-centring (Phases 3 and 4) | 1022 | 863 | A launch on a Cartesian grid, a tilt off $y$, the input port's spelling of §5.3, a ledger that survives across `transport` calls (Q21) |
 
 The plate's counts are net lines against the SEP 8 base at the end of the prototype, with
@@ -2272,6 +2333,7 @@ None.
 | V27 | The thin-screen certificate in the vector flux (§4.2) | A phase grating that scatters $2\times10^{-4}$ of a p-polarised beam to $\cos\theta_a=0.05$, against `model_error` $=10^{-3}$; the same grating on an s-polarised beam; and random gratings and polarisations, their change of vector flux against the certificate | The p case refused and the s case admitted; the change never above the certificate, beyond rounding. Measured in the prototype: the values in §4.2 |
 | V28 | Uniform Jones maps in the vector flux (§4.2) | On a line and a Cartesian plane, a beam tilted by 30° through `PolarisationTransform`: a half-wave map s to p and back, random unitary and passive maps, and a multiple of the identity; `Mirror` with $r_p\ne r_s$ and with $r_p=-r_s$, on content off both grid axes, on an occupied Nyquist column of the reflected axis with a component along the other, and on its neighbour; the same maps on a radial plane; and a swap, a random unitary map and a lossless mirror in an absorbing medium, $n=1.5+0.5i$, its flux against $\mathrm{Re}(\mathbf E\times\mathbf H^*)_z$ from $\mathbf k\times\mathbf E$ | Vector flux conserved per bin to rounding for a unitary map and never raised by a passive one, no negative specified loss; the multiple of the identity and the radial plane as before; the perfect conductor as before on every column but the Nyquist one, which keeps its flux. Measured in the prototype: within $10^{-13}$ |
 | V29 | Setting a sampled launch's energy (§4.5, §5.5) | `Attenuator` with a number and with a function of frequency, on line, Cartesian and radial planes and on a beam tilted by 30°: the vector flux per bin; its reference and geometry; $T$ and $1-T$ of one plane; $T=0$ and $T=1$. An exit plane attenuated and launched into a second crystal, against the state launched from the whole plane | The flux per bin is $T(\omega)$ times the input's, the two outputs' energies add to it, and the second crystal's launched state is $\sqrt T$ times the whole plane's, all to rounding; $T=1$ returns the samples unchanged; reference and geometry unchanged |
+| V30 | A radial plane on a Cartesian grid (§4.8) | (a) A Gaussian beam, scalar and elliptically polarised, on field and envelope grids, onto even, odd, unequal and collared Cartesian grids, against the beam built there; a ring with a curved, frequency-dependent core against its samples at the nodes. (b) A lens and `FreeSpace` before the conversion against after it. (c) The energies on both sides; the shares outside the window and beyond the band against their closed forms for a Gaussian, $1-{\rm erf}^2(\sqrt2a/w)$ and $1-{\rm erf}^2(Kw/\sqrt2)$; a weak wide wing whose own share is lost within a small total. (d) The launched state in a crystal cut off its principal planes; a scalar plane against the same with $E_y=0$. (e) Recorded, not a test: a 40 fs pulse of 60 µm waist through 1 mm of a BK7-like glass with a Kerr response, run on 128 radial nodes and converted, against the same run on the Cartesian grid | (a) $10^{-7}$ and $10^{-6}$, the beam's tails at the window's edge. (b) $10^{-6}$. (c) $10^{-12}$ for the energy; 1 % and 4 % of the shares, the quadrature across the kink where a circle first leaves the rectangle, which falls as the radial grid is refined. (d) $10^{-6}$, the aliasing of the reference beam's own samples; exact for the scalar plane. (e) Measured in the prototype: $1.8\times10^{-6}$ relative on $64^2$ columns at 1.6 µJ; at 4 µJ, broadened to 718–894 nm at $10^{-3}$ of the peak, $5.9\times10^{-5}$ on $64^2$ and $2.0\times10^{-6}$ on $96^2$, so the difference is the Cartesian grid's resolution; on $32^2$ at 1.6 µJ $3.5\times10^{-4}$, the same after 0.1 mm of BBO. Not yet measured: an octave-wide spectrum or ionisation |
 
 No test runs a full-length propagation. V10 to V13 use short crystals and few steps. V25 is a recorded run of about 45 min, not a test.
 
@@ -2285,7 +2347,8 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
   floor); what a single pass leaves out; the
   vector and scalar flux readings, and which one each account across a hand-over reports.
 - The crystals page (`docs/guide/free-space/crystals.md`): the outside
-  launch, the sampled launch and how to set its energy (§4.5), the input port and the exit; that a receiving run needs its
+  launch, the sampled launch and how to set its energy (§4.5), a seed from a radial run
+  (§4.8), the input port and the exit; that a receiving run needs its
   own `frame`; that it places each plane member at its laboratory position relative to
   the first plane member's path axis, and external and inside members at their requested
   positions relative to that axis, so that a pump realigned onto a displaced beam is
@@ -2426,6 +2489,11 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
 - **Dropping each plane member's origin**, the earlier rule. A displacement held under
   `"origin"` was lost and the same one held under `"window"` kept, so the storage mode
   changed the overlap of the beams and the conversion (§4.8).
+- **Interpolating a radial field onto the Cartesian nodes.** Its error depends on the
+  interpolant, and waves beyond the Cartesian band fold back to other angles unseen (§4.8).
+- **A radial-to-Cartesian step inside `couple` or the crystal launch.** It would choose the
+  place of the conversion for the user, who gains most by imaging the beam first, and would
+  hide its two losses.
 - **An `energy` argument on `couple` or `CrystalLaunch.plane`.** Shorter, but it would
   replace the energy that the first stage computed, up or down, with nothing in the
   plane's history to say so. An `Attenuator` records the loss and cannot add energy (§5.5).
@@ -2479,7 +2547,8 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
    placement of plane members at their laboratory positions and its refusals (§4.8);
    the run's axis recorded in the realised launch and the exit plane continuing it
    (§4.6; the exit itself is Phase 2's);
-   crystal → fibre on Cartesian grids. Verifies V11, V13, V15, V14 for sampled planes
+   crystal → fibre on Cartesian grids; a radial plane into a crystal by `to_cartesian`, and
+   scalar planes in the crystal launch (V30). Verifies V11, V13, V15, V14 for sampled planes
    and plane members' positions, V26's launch-level cases, V29's launch and V20 for its refusals, and records V25. Decides Q8 and Q22, implements Q14's vector-flux accounts, and decides Q16 for a launch from a plane, and
    confirms §6.5.
 5. **Native backend.** The launched state and the start from a plane on the native CPU
@@ -2550,8 +2619,9 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
   (option B) has a field error of $c_m\tan\theta/(kw)$, with $c_m$ set by the profile's
   order (§6.4, V21), and is admitted only for super-Gaussian members until the
   interpolated transform exists, while that error is below the launch budget.
-- **Q11 (not in this SEP unless taken up).** A radial-to-Cartesian regrid of a plane, for
-  a radial plate run into a crystal (#1018, fourth piece); and an exact rotation of a plane
+- **Q11 (settled in part).** The radial-to-Cartesian regrid of a plane, for a radial plate
+  run into a crystal (#1018, fourth piece), was taken up by the author on 2026-12-24 and
+  prototyped (§4.8, §5.5, V30). Not in this SEP unless taken up: an exact rotation of a plane
   onto a tilted beam's own axis, for a tilted exit beam into a fibre. Until then
   `Alignment`'s paraxial tilt is the tool on a Cartesian plane.
 - **Q12 (settled by the prototype).** The level at which the radial approximation of
@@ -2986,6 +3056,11 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
   exit plane's energy into a second crystal, its launched state $\sqrt{0.3}$ times the
   whole plane's, both to rounding. Changed: §4.5, §5.3, §5.5, §5.6, §8, §10, §11 and
   V29 (new).
+- 2026-12-24: Radial runs into a crystal. The author took up the first half of Q11, for
+  white-light seeding of an OPA, where the plate's run may be affordable on a radial grid
+  only. The prototype has it. Building it showed that the crystal launch refused scalar
+  planes, which most radial runs give; it now reads them as §4.2 does. Changed: §2, §3,
+  §4.8, §5.5, §5.6, §6.8, §6.9, §8, §10, §11, Q11 and V30 (new).
 
 ### AI review — 2026-12-21
 
