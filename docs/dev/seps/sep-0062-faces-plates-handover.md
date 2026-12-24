@@ -786,6 +786,14 @@ face, is part of the realised launch (§4.8).
 - laboratory $(E_x,E_y)$ per column and bin inside the crystal, projected by SEP 8's
   2×2 inverse of the transverse rows of $F_E$.
 
+The energy of a sampled launch is set before the launch, where the change is visible and
+recorded. A fraction of a plane is taken with `Attenuator` in `transport` (§5.5). To reach
+a stated energy below the plane's own, the transmission is the stated energy over the
+plane's, both in the outside medium before the face, as for an outside launch. Arrays inside the
+crystal are the caller's to scale, by the square root of the energy ratio. A launch takes
+no energy beside a sampled field, since that would replace a computed energy without a
+trace (§10).
+
 The last two need no face. Their convention, optics or internal, is stated with the
 array, and their transverse axis is the grid's stored one; they are converted with the
 named helpers of conventions §2. A branch array under another gauge identifier is
@@ -1608,6 +1616,8 @@ simulation = Simulation.from_crystal(
 port = simulation.input_port()                 # a crystal port: outside medium, face, frame
 launch = couple(plane, port, model="crystal")  # one plane member; the port's face applied
 second = simulation.with_input(launch)
+part, _ = transport(plane, [Attenuator(0.3)])  # 30 % of the plane's energy (§5.5)
+seeded = simulation.with_input(couple(part, port, model="crystal"))
 
 pump = CrystalLaunch.external(beam, angle=(0.0, 0.0), polarisation="s")
 second = simulation.with_input(launch + pump)  # members combined by +, as SEP 8's are
@@ -1637,8 +1647,8 @@ CrystalLaunch.sampled(fields=e_xy, convention="optics")              # inside, p
   port's face model, the constructor the prototype built and tested; `couple` adds the
   port's checks of medium, lattice and basis.
 - `Simulation.with_input(launch)` starts the run from a launch that holds a plane
-  member, alone or combined, never rescaled, cut at the mask but not at the product box
-  (§4.8). The run's `frame` must be given.
+  member, alone or combined, never rescaled (its energy is set on the plane, §4.5), cut
+  at the mask but not at the product box (§4.8). The run's `frame` must be given.
 - `CrystalLaunch.sampled(...)` takes arrays inside the crystal, as SEP 8's equal-flux
   branch amplitudes with their gauge identifier, or as laboratory fields; the convention
   is stated.
@@ -1707,6 +1717,17 @@ far = transport(plane, [FreeSpace(0.5, SpatialMedium(air), output=far_grid,
   (`WindowDelayWarning`, `WindowShiftWarning`), and refuses a branch that would
   wrap round the space window and a branch-based reference at a branch degeneracy
   (§4.7).
+- `Attenuator(transmission)`: multiplies the field by $\sqrt{T(\omega)}$, alike in both
+  polarisations and at every node. `transmission` is a power fraction in $[0,1]$, a number
+  or a function of positive angular frequency in rad/s. It stands for a neutral filter,
+  or for one output of a beam splitter: the two outputs are two calls on the same plane,
+  with $T$ and $1-T$. It adds no phase, delay or displacement; the glass of a real
+  splitter is a `LinearPlate` or a `SpectralTransfer` beside it, and a splitter whose s
+  and p transmissions differ is a `PolarisationTransform`. A scalar commutes with every
+  plane wave's metric, so the vector flux of each frequency falls by exactly $T(\omega)$
+  on any grid. The report gives the energy taken as the element's specified loss. It is
+  passive, as every element is: a sampled field is scaled up only by its samples, for
+  example to match a measured energy, and that is the caller's statement about the data.
 - `Recentre()`: moves the beam rigidly so that its energy centroid, over all frequencies
   and both polarisation components, lies at the window centre, and sets the held shift to
   zero, so that the beam lies on the plane's path axis (§4.7,
@@ -1781,7 +1802,8 @@ far = transport(plane, [FreeSpace(0.5, SpatialMedium(air), output=far_grid,
 - Line-grid planes are admitted by `FreeSpace`, `Aperture` (a new `"slit"` shape of full
   width $D_x$, or a half-plane in $x$), `ThinLens`, `Alignment` (in $x$: a displacement in
   $x$ and $y$, a tilt in $x$ only), `Mirror` (its s axis along $x$ or $y$),
-  `PolarisationTransform`, `SpectralTransfer`, `PlanarInterface`, `LinearPlate` (tilted
+  `PolarisationTransform`, `SpectralTransfer`, `Attenuator`, `PlanarInterface`,
+  `LinearPlate` (tilted
   about $y$ only) and `Recentre` (in $x$), in J/m per unit width as a line run measures energy. On a line a
   `ThinLens` is the cylindrical lens $e^{-ikx^2/2f}$, focusing in $x$; on a Cartesian plane
   the same element is spherical, so a line lens has no Cartesian counterpart of the same
@@ -1837,6 +1859,8 @@ Each with an error that names it:
 - a lens, aperture or mask on a radial plane with a nonzero centre or held shift; a
   lens centre with a nonzero $y$ on a line; a `TransmissionMask` given as samples on a
   plane with a held shift, or with a centre off the axis (§5.5);
+- an `Attenuator` whose transmission is not finite or lies outside $[0,1]$ at any
+  frequency of the band (§5.5);
 - `exit` missing on a crystal file, and `exit` on any other file;
 - a lossy outside medium, or one that varies along $z$;
 - content of a plate's plane outside the plate crystal's model range, above $10^{-12}$
@@ -2247,6 +2271,7 @@ None.
 | V26 | Positions across a hand-over | Transport-level cases (Phase 3), on a Cartesian grid of 64 × 32 and on a line, a 1 mm BK7 plate tilted by 0.5 rad about $y$: the beam's laboratory position, its held shift plus its window centroid, under `displacement="origin"` and `"window"`, and again after a `Mirror`; after `Recentre()`, the same field from either mode, its centroid at the window centre, its held shift zero and the move reported; under `"recentre"`, the held shift zero and the centroid at the window centre to the lateral colour, since the plate removes the reference branch's displacement at the carrier only. Launch-level cases (Phase 4), on a line grid of 128 columns and half-width 1.2 mm into a BBO run with no $\chi^{(2)}$ tensor, the same plate, each built under `"origin"` and under `"window"`: a plane member through the plate beside an external pump on the axis; and two plane members, one through the plate and one through an untilted plate of the same glass $d\cos\alpha$ thick. The launched states under the two modes against each other; the members' relative offset against the closed form $d\sin(\alpha-\beta)/\cos\beta$ at the carrier. Not tested: a launch on a Cartesian grid, a tilt about $x$ or an oblique axis (a displacement in $y$) | Rounding for the launched states of the two modes, the laboratory positions and the held shift, since the translation is exact in the periodic DFT representation (the tests: $10^{-13}$ relative for the launched states, $10^{-12}$ relative and $10^{-15}$ m for the transport cases); $10^{-5}$ relative for the offset against the closed form, which the lateral colour sets. Measured in the prototype: the launched states under `"origin"` and `"window"` agree to $1.6\times10^{-16}$ (plane member and external pump) and $1.7\times10^{-16}$ (two plane members); the relative offset against the closed form to $1.2\times10^{-6}$ relative, the lateral colour of a 50 fs pulse ($\Delta=185.76$ µm); two lobes of 80 % at $-0.9$ mm and 20 % at $+0.9$ mm on a line of period 2.4 mm, which `Recentre()` moved by $+0.54$ mm to a centroid of $-0.48$ mm with nothing in the edge band, are refused with a wrapped share of 0.200, as is the same move by `Alignment`; at $\pm0.6$ mm they are centred, and a lobe of $5\times10^{-5}$ at $+0.9$ mm is moved and reported; two packets at 30° and $\pm80$ µm with equal $|\mathbf E_\perp|^2$, one p and one s, have their centroid 11.43 µm towards the p one, $a/7$ (0 with the edge check's weighting), and `Recentre()` moves it to the axis; `Recentre()` after either mode gives the same field to $1.9\times10^{-16}$ with the centroid within $2\times10^{-21}$ m of the centre; `"recentre"` leaves the lateral colour, 0.63 nm ($3.4\times10^{-6}$ of $\Delta$) for 30 fs; through a `Mirror`, the laboratory positions under the two modes agree within $10^{-15}$ m. Position-dependent elements after the plate (Phase 3, 64 × 32, then `Recentre()`): `"origin"` against `"window"` through a `ThinLens(0.1)` $1.7\times10^{-12}$ (on a line $1.7\times10^{-12}$), a smooth `TransmissionMask` $6.6\times10^{-16}$, a 1 mrad `Alignment` tilt $5.4\times10^{-14}$ and a 5 mrad one $1.2\times10^{-9}$ (its spectrum nearer the grid's band edge, where the sampled screen aliases), an `Aperture` centred on the beam with a super-Gaussian edge of order 4 $3.2\times10^{-7}$, a `tanh` edge of 60 µm $4.6\times10^{-4}$ and a hard edge $6.6\times10^{-2}$ (an edge is sampled at other points in the two storages, the displacement not being a whole number of nodes: the agreement is the edge's own sampling error, which a sub-node move of the beam shows as well; tests: $10^{-11}$, $10^{-14}$, $10^{-12}$ and $10^{-6}$); the plate then a `ThinLens(0.1)` steers the beam by $k\Delta/f$, a mean stored wavenumber of $1.4589\times10^4$ rad/m under both modes (it was 0.12 rad/m under `"origin"`); a lens centred at $c=150$ µm steers a beam on the axis by $kc/f$ to $2\times10^{-16}$ relative and one held at $c$ by nothing, to $2\times10^{-16}$ of $kc/f$. Launch level (Phase 4): with a `ThinLens(0.5)` between the plate and the launch the two modes launch states $1.7\times10^{-13}$ apart (0.24 before the rule; test $10^{-12}$); the first member's axis, a pump placed 60 µm apart relative to A between `A + B + pump` and `B + A + pump` to $10^{-9}$; a second stage's exit 40 µm off the first's axis at $(40\ \mu\text{m}, 0, L)$ and a bypass placed $-40$ µm from it to $10^{-9}$. The warning (Phase 3): the plate then a lens on the axis names the plate, $+185.8$ µm in $x$, 2.63 rms radii (70.72 µm) and a steer of $-1.858$ mrad, the same under both modes; none after `Alignment(displacement=)`, `Recentre()`, `"recentre"`, a stated centre $(0,0)$, `warn_offset=False` or a 3.4 µm shift (0.05 rms radius); one per element per call; an aperture and a mask with their own consequence; a beam built 150 µm off centre, or held there, warns without a cause and with a steer of $-1.5$ mrad. Not yet measured: the difference between `Recentre()` and `"recentre"` after a birefringent plate, the share-weighted walk-off; the second trigger from a crystal run's walk-off |
 | V27 | The thin-screen certificate in the vector flux (§4.2) | A phase grating that scatters $2\times10^{-4}$ of a p-polarised beam to $\cos\theta_a=0.05$, against `model_error` $=10^{-3}$; the same grating on an s-polarised beam; and random gratings and polarisations, their change of vector flux against the certificate | The p case refused and the s case admitted; the change never above the certificate, beyond rounding. Measured in the prototype: the values in §4.2 |
 | V28 | Uniform Jones maps in the vector flux (§4.2) | On a line and a Cartesian plane, a beam tilted by 30° through `PolarisationTransform`: a half-wave map s to p and back, random unitary and passive maps, and a multiple of the identity; `Mirror` with $r_p\ne r_s$ and with $r_p=-r_s$, on content off both grid axes, on an occupied Nyquist column of the reflected axis with a component along the other, and on its neighbour; the same maps on a radial plane; and a swap, a random unitary map and a lossless mirror in an absorbing medium, $n=1.5+0.5i$, its flux against $\mathrm{Re}(\mathbf E\times\mathbf H^*)_z$ from $\mathbf k\times\mathbf E$ | Vector flux conserved per bin to rounding for a unitary map and never raised by a passive one, no negative specified loss; the multiple of the identity and the radial plane as before; the perfect conductor as before on every column but the Nyquist one, which keeps its flux. Measured in the prototype: within $10^{-13}$ |
+| V29 | Setting a sampled launch's energy (§4.5, §5.5) | `Attenuator` with a number and with a function of frequency, on line, Cartesian and radial planes and on a beam tilted by 30°: the vector flux per bin; its reference and geometry; $T$ and $1-T$ of one plane; $T=0$ and $T=1$. An exit plane attenuated and launched into a second crystal, against the state launched from the whole plane | The flux per bin is $T(\omega)$ times the input's, the two outputs' energies add to it, and the second crystal's launched state is $\sqrt T$ times the whole plane's, all to rounding; $T=1$ returns the samples unchanged; reference and geometry unchanged |
 
 No test runs a full-length propagation. V10 to V13 use short crystals and few steps. V25 is a recorded run of about 45 min, not a test.
 
@@ -2260,7 +2285,7 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
   floor); what a single pass leaves out; the
   vector and scalar flux readings, and which one each account across a hand-over reports.
 - The crystals page (`docs/guide/free-space/crystals.md`): the outside
-  launch, the sampled launch, the input port and the exit; that a receiving run needs its
+  launch, the sampled launch and how to set its energy (§4.5), the input port and the exit; that a receiving run needs its
   own `frame`; that it places each plane member at its laboratory position relative to
   the first plane member's path axis, and external and inside members at their requested
   positions relative to that axis, so that a pump realigned onto a displaced beam is
@@ -2401,6 +2426,11 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
 - **Dropping each plane member's origin**, the earlier rule. A displacement held under
   `"origin"` was lost and the same one held under `"window"` kept, so the storage mode
   changed the overlap of the beams and the conversion (§4.8).
+- **An `energy` argument on `couple` or `CrystalLaunch.plane`.** Shorter, but it would
+  replace the energy that the first stage computed, up or down, with nothing in the
+  plane's history to say so. An `Attenuator` records the loss and cannot add energy (§5.5).
+- **A multiple of the identity in `PolarisationTransform`** as the only attenuator. It
+  works, but the user must find it, and must take the square root by hand.
 - **An entrance column evanescent inside refused by name.** Counting it against the
   launch budget has the same effect when it matters and needs no separate refusal (§4.1).
 - **Line grids deferred to a later proposal.** The prototype admitted line planes in
@@ -2423,11 +2453,12 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
    and `field_plane` with `exit` on a crystal file, under both models, from the overlap
    of Phase 1; the crystal frame's tables in the plane-reference record (§4.6); total
    reflection; the grazing share; the oblique s/p `PlanarInterface`; line planes in
-   `SpatialState` and the admitted elements, with the `"slit"` shape, the 1-D Fresnel
+   `SpatialState` and the admitted elements, with `Attenuator`, the `"slit"` shape, the 1-D Fresnel
    output and the line refusals of §5.6; `FieldPlane.from_analytic` on a line; far-field
    and aperture readings outside. Verifies V3, V4 and V5 at the exit, V7, V12, V16, V18
    and V19. Decides Q5 and Q19, and implements the vector-flux plane energy of Q9 with
    the thin-screen certificate and the uniform Jones maps in that measure (§4.2, V27, V28).
+   Verifies V29 on planes.
 3. **Linear plate**, under both models: tilted, isotropic and birefringent, on line and
    Cartesian grids, and untilted on radial grids by the azimuthal approximation of §4.7
    with its computed error and warning (Q12, settled); the held shift carried by
@@ -2449,7 +2480,7 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
    the run's axis recorded in the realised launch and the exit plane continuing it
    (§4.6; the exit itself is Phase 2's);
    crystal → fibre on Cartesian grids. Verifies V11, V13, V15, V14 for sampled planes
-   and plane members' positions, V26's launch-level cases and V20 for its refusals, and records V25. Decides Q8 and Q22, implements Q14's vector-flux accounts, and decides Q16 for a launch from a plane, and
+   and plane members' positions, V26's launch-level cases, V29's launch and V20 for its refusals, and records V25. Decides Q8 and Q22, implements Q14's vector-flux accounts, and decides Q16 for a launch from a plane, and
    confirms §6.5.
 5. **Native backend.** The launched state and the start from a plane on the native CPU
    build. Verifies V17.
@@ -2948,6 +2979,13 @@ No test runs a full-length propagation. V10 to V13 use short crystals and few st
   node. The wrap and edge checks keep the field's own measure, and so does the warning's
   rms radius, since the flux at a node can be negative and its variance with it. The
   prototype has it. Changed: §5.5 and V26.
+- 2026-12-24: The energy of a sampled launch. The author asked how to take a fraction of
+  an external beam, since a sampled launch is never rescaled; the draft did not say. The
+  energy is set on the plane, with a new element, `Attenuator`. The prototype does not
+  have the element; there, the same scalar given to `PolarisationTransform` put 0.3 of an
+  exit plane's energy into a second crystal, its launched state $\sqrt{0.3}$ times the
+  whole plane's, both to rounding. Changed: §4.5, §5.3, §5.5, §5.6, §8, §10, §11 and
+  V29 (new).
 
 ### AI review — 2026-12-21
 
