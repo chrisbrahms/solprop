@@ -63,7 +63,8 @@ class CartesianReport:
         Vector-flux energy of the radial and of the Cartesian plane, J.
     window_loss : float
         Share of the field, weighted by ``n |E|^2``, outside the Cartesian grid's
-        requested half-widths. The part beyond its period wraps.
+        requested half-widths. The part beyond the corners of its period is left out;
+        the rest of what lies beyond the period wraps.
     band_loss : float
         Share of the energy in waves beyond the Cartesian grid's band, left out.
     omega : numpy.ndarray
@@ -144,6 +145,27 @@ def _shares(
     return (float(np.sum(lost)) / whole if whole > 0 else 0.0), each
 
 
+def _images(space: FreeGrid, radius: float) -> int:
+    """Return the most periodic images of one node inside a centred disc, at least one.
+
+    The node itself is not counted. A disc through the corners of a square period holds
+    one image of a node near a side; that of a long, narrow one holds several.
+    """
+    counts = np.zeros(space.n_columns, dtype=int)
+    period_x, period_y = (
+        count * float(axis[1] - axis[0])
+        for count, axis in ((space.n_x, space.x), (space.n_y, space.y))
+    )
+    x, y = np.tile(space.x, space.n_y), np.repeat(space.y, space.n_x)
+    reach_x, reach_y = (math.ceil(radius / p) for p in (period_x, period_y))
+    for m in range(-reach_x, reach_x + 1):
+        for n in range(-reach_y, reach_y + 1):
+            if m or n:
+                far = np.hypot(x + m * period_x, y + n * period_y)
+                counts += far < radius * (1.0 - 1e-12)
+    return max(1, int(np.max(counts)))
+
+
 def _columns(
     field: Complex[np.ndarray, "n_r n_values"], source: RadialGrid, space: FreeGrid
 ) -> Complex[np.ndarray, "n_columns n_values"]:
@@ -184,8 +206,9 @@ def to_cartesian(
     space : solprop.grid.FreeGrid
         The Cartesian grid. A line grid is refused: a round beam is not uniform in y.
     tolerance : float, optional
-        Largest share of the field outside the grid's requested half-widths, and of the
-        energy beyond its band. Default 1e-4, the budget of a hand-over.
+        Largest share of the field outside the grid's requested half-widths, times the
+        number of periods it can fold from (one for a square window), and largest share
+        of the energy beyond its band. Default 1e-4, the budget of a hand-over.
 
     Returns
     -------
@@ -251,10 +274,17 @@ def to_cartesian(
     band_loss, band_spectrum = _shares(
         np.sum(steep * before, axis=0), np.sum(before, axis=0)
     )
-    if window_loss > tolerance:
+    # The columns sum every periodic image of the field, in phase for a wide halo. The
+    # field beyond the period's corners is outside the window at every azimuth and is
+    # left out; what remains outside folds onto a node at most `images` times.
+    corner = math.hypot(space.n_x * step_x, space.n_y * step_y) / 2.0
+    images = _images(space, corner)
+    nodal = np.where((source.r <= corner)[:, None, None], nodal, 0.0)
+    if images * window_loss > tolerance:
         msg = (
             f"{window_loss:.3e} of the field lies outside the Cartesian window of "
-            f"half-widths {space.radius_x:.4g} m and {space.radius_y:.4g} m, above "
+            f"half-widths {space.radius_x:.4g} m and {space.radius_y:.4g} m and can "
+            f"fold onto a node from {images} period(s), above "
             f"{tolerance:.1e}: widen it, or image the beam down on the radial "
             "plane first"
         )

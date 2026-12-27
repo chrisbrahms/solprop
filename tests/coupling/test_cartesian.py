@@ -209,6 +209,55 @@ def test_the_band_loss_of_a_steep_ring_depends_on_its_polarisation(jones, balanc
     )
 
 
+def _core_and_halo(space, along, share=5e-5, wide=1e-3):
+    """A 30 um core along x and a wide halo holding a small share of its energy."""
+    grid = _grid()
+    square = np.asarray(space.r)[:, None] ** 2
+    line = np.exp(-(((grid.omega - grid.omega0) / (0.02 * grid.omega0)) ** 2))
+    core = np.exp(-square / 30e-6**2) * line * grid.active_mask
+    halo = np.sqrt(share) * 30e-6 / wide * np.exp(-square / wide**2)
+    halo = halo * line * grid.active_mask
+    field = np.zeros((square.size, 2, grid.n_omega), dtype=complex)
+    field[:, 0] = core
+    field[:, along] += halo
+    return FieldPlane.from_samples(
+        1e9 * field,
+        grid,
+        PlaneGeometry(0.0),
+        exterior="zero",
+        space=space,
+        medium=GLASS,
+    )
+
+
+@pytest.mark.parametrize("along", [0, 1])
+def test_a_wide_halo_does_not_fold_into_the_window(along):
+    # A share of 5e-5 passes the window's guard, but it covers some eighty periods,
+    # whose images add in phase on the periodic grid: summed whole, it would add
+    # 2 pi (w / L)^2 = 157 times its own energy, 0.8 % of the core's.
+    source = RadialGrid(2.6e-3, 640)
+    space = FreeGrid(100e-6, 32, 100e-6, 32)
+    moved, report = to_cartesian(_core_and_halo(source, along), space)
+    assert 4e-5 < report.window_loss < 6e-5
+    reference = _core_and_halo(space, along)
+    # At most the lost light folds, once: error energy within the share lost.
+    assert _departure(moved, reference) ** 2 < 5e-5
+    assert report.energy_out <= report.energy_in
+    assert report.energy_out == pytest.approx(report.energy_in, rel=1e-4)
+
+
+def test_folding_in_a_narrow_window_counts_every_image():
+    # The disc through the corners of a 5 to 1 window holds several periods of its short
+    # side, so the same share outside is no longer within the budget.
+    source = RadialGrid(2.6e-3, 640)
+    narrow = FreeGrid(500e-6, 160, 100e-6, 32)
+    plane = _core_and_halo(source, 1)
+    with pytest.raises(CouplingError, match="outside the Cartesian window"):
+        to_cartesian(plane, narrow)
+    _, report = to_cartesian(plane, narrow, tolerance=1e-3)
+    assert report.window_loss < 1e-4
+
+
 def test_a_weak_wing_lost_to_the_window_shows_in_its_own_share():
     # A broadened seed: 1e-6 of the energy near 650 nm in a beam four times wider. The
     # total passes the budget; the wing's own share says that it is mostly cut.
