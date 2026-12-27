@@ -316,6 +316,30 @@ def test_a_flux_the_grids_do_not_resolve_is_refused():
         assert report.energy_out == pytest.approx(report.energy_in, rel=1e-6)
 
 
+def test_a_field_the_radial_grid_does_not_resolve_is_refused():
+    # Light at the last wavenumber of the radial grid's own band, which its nodes just
+    # represent and its quadrature does not integrate between them: the Cartesian sum
+    # gains 1.2 % with no loss to report and the flux in proportion.
+    source = RadialGrid(0.8e-3, 32)
+    grid = _grid()
+    line = np.exp(-(((grid.omega - grid.omega0) / (0.01 * grid.omega0)) ** 2))
+    samples = 1e9 * j0(source.k_r[-1] * source.r)[:, None, None] * line
+    plane = FieldPlane.from_samples(
+        (samples * grid.active_mask).astype(complex),
+        grid,
+        PlaneGeometry(0.0),
+        exterior="zero",
+        space=source,
+        medium=SpatialMedium(),
+    )
+    space = FreeGrid(0.804e-3, 128, 0.804e-3, 128)
+    with pytest.raises(CouplingError, match="does not resolve the field"):
+        to_cartesian(plane, space)
+    _, report = to_cartesian(plane, space, tolerance=0.02)
+    assert max(report.window_loss, report.band_loss) == 0.0
+    assert report.energy_out / report.energy_in == pytest.approx(1.0116, abs=2e-4)
+
+
 def test_what_cannot_be_converted_is_refused():
     plane = _plane(RADIAL)
     with pytest.raises(CouplingError, match="takes a radial plane"):

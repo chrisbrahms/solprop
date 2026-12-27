@@ -9,9 +9,11 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+from optmat.solid.models.registry import default_model
 from tests.coupling.sequence_cases import apply_sequence
 
 from solprop.constants import C
+from solprop.coupling import FieldPlane, PlaneGeometry, transport
 from solprop.coupling.elements import (
     Alignment,
     Aperture,
@@ -48,7 +50,9 @@ from solprop.optics import (
 )
 from solprop.output.records import SavedPlane
 from solprop.output.serialisation import serialise
+from solprop.physdata import OptmatGlass
 from solprop.profiles import Linear
+from solprop.pulses import GaussianPulse, SpatialPulse
 from solprop.spatial import SpatialFlux, SpatialMedium
 from solprop.stats import ApertureSet, StatsSpec, collect
 
@@ -257,9 +261,30 @@ def test_fresnel_interface_conserves_energy_and_tracks_the_medium(
     with pytest.raises(CouplingError, match="PlanarInterface"):
         FreeSpace(0.1, air).apply(result.state)
     FreeSpace(0.1, glass).apply(result.state)
-    with pytest.raises(CouplingError, match="lossless"):
+    with pytest.raises(CouplingError, match="real indices"):
         PlanarInterface(air, SpatialMedium(1.5 + 0.01j)).apply(state)
     assert grid.n_omega > 0
+
+
+def test_the_interface_takes_a_glass_that_absorbs_only_where_there_is_no_light():
+    # optmat's fused silica has Im n / Re n up to 4e-4 at the edges of this band, and
+    # nothing at the pulse: the face is that of its real index.
+    glass = SpatialMedium(OptmatGlass.from_model(default_model("SiO2")))
+    grid = EnvelopeGrid.from_limits(1e-3, 800e-9, (500e-9, 1.4e-6), 2e-13)
+    index = glass.index(grid.omega[grid.active_mask & (grid.omega > 0)])
+    assert 1e-4 < np.max(np.abs(index.imag) / index.real) < 1e-3
+    beam = SpatialPulse(
+        GaussianPulse(wavelength=800e-9, fwhm=30e-15, energy=1e-6), 2e-4
+    )
+    plane = FieldPlane.from_pulse(
+        beam, grid, PlaneGeometry(0.0), space=RadialGrid(1.2e-3, 64), medium=glass
+    )
+    out, _ = transport(plane, [PlanarInterface(glass, SpatialMedium())])
+    n = float(glass.index(np.array([2 * np.pi * C / 800e-9]))[0].real)
+    # The index changes by about 1e-3 across the pulse's band.
+    assert out.energy() == pytest.approx(
+        4 * n / (1 + n) ** 2 * plane.energy(), rel=1e-4
+    )
 
 
 def test_spectral_transfer_attenuates_by_its_squared_modulus(

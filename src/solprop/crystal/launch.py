@@ -704,7 +704,8 @@ class CrystalLaunch(Displayed):
         Parameters
         ----------
         beam : SpatialPulse or Pulse
-            A scalar spatial beam with no tilt and no `propz`, or, on the plane wave
+            A scalar spatial beam with no tilt, `propz` metres past its waist along its
+            own axis at the face, or, on the plane wave
             (normal incidence only), a temporal pulse.
         angle : tuple of float
             The external tilts ``(theta_x, theta_y)``, rad (:class:`ExternalBeam`).
@@ -866,7 +867,7 @@ def member_text(member: LaunchMember) -> str:
 
 
 def _refuse_external(member: LaunchMember) -> None:
-    """Refuse an external member with a label, a jones, a tilt or a `propz`."""
+    """Refuse an external member with a label, a jones, a tilt or a screened `propz`."""
     beam = member.beam
     if member.label is not None or member.jones is not None:
         msg = (
@@ -876,14 +877,20 @@ def _refuse_external(member: LaunchMember) -> None:
         )
         raise CrystalError(msg)
     if isinstance(beam, SpatialPulse):
-        if any(beam.tilt) or beam.propz != 0.0 or len(beam.jones) != 1:
+        if any(beam.tilt) or len(beam.jones) != 1:
             msg = (
-                "a beam launched from outside is scalar, untilted and at its waist "
-                "at the face: its direction is the ExternalBeam's angle, got "
-                f"tilt={beam.tilt!r}, propz={beam.propz!r}, jones={beam.jones!r}"
+                "a beam launched from outside takes its direction and polarisation "
+                "from angle and polarisation: its SpatialPulse is scalar and untilted, "
+                f"got tilt={beam.tilt!r}, jones={beam.jones!r}"
             )
             raise CrystalError(msg)
         external = cast("ExternalBeam", member.external)
+        if external.tilt_model == "screen" and beam.propz != 0.0:
+            msg = (
+                "the 'screen' tilt model has no beam frame to carry the beam along: "
+                f"launch it at its waist, got propz={beam.propz!r}"
+            )
+            raise CrystalError(msg)
         if external.tilt_model == "frame" and beam.m != 1:
             msg = (
                 "the 'frame' tilt model has the closed form of a Gaussian only (m = 1),"

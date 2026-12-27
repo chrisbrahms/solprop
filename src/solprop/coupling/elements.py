@@ -90,6 +90,7 @@ _EPS = float(np.finfo(float).eps)
 _WRAP_BUDGET = 1e-4
 _CHUNK = 2**20
 """Complex elements of a direct-summation kernel block (16 MiB)."""
+_FACE_LOSS = 1e-4
 _OCCUPIED = 1e-12
 """Relative content below which a node or column counts as empty in a diagnostic."""
 _FRAME_TOLERANCE = 1e-12
@@ -2478,7 +2479,7 @@ def _mirror_flips(
 
 @dataclass(frozen=True, eq=False)
 class PlanarInterface:
-    r"""A plane boundary between two lossless media, at normal incidence.
+    r"""A plane boundary between two media, at normal incidence.
 
     Tangential E/H continuity gives :math:`t_E=2n_1/(n_1+n_2)` and
     :math:`r_E=(n_1-n_2)/(n_1+n_2)` per frequency, with
@@ -2486,7 +2487,9 @@ class PlanarInterface:
     angular column, and the departure of an oblique column's flux from the
     normal-incidence coefficient is reported as approximation error. The output
     plane is in `second`, so a second application of the same interface is
-    refused: a Fresnel factor is applied once.
+    refused: a Fresnel factor is applied once. The coefficients use the media's real
+    indices; a medium whose ``|Im n| / Re n``, weighted by the plane's energy, exceeds
+    1e-4 is refused, which light leaving a plate of a millimetre cannot reach.
 
     Attributes
     ----------
@@ -2515,7 +2518,8 @@ class PlanarInterface:
         Raises
         ------
         CouplingError
-            If the plane is not in `first` or either medium is lossy.
+            If the plane is not in `first`, or either medium absorbs too strongly where
+            the plane holds light.
         """
         grid = state.grid
         if not _same_medium(state.medium, self.first, grid):
@@ -2527,9 +2531,16 @@ class PlanarInterface:
         band = _band(grid)
         first = _index(self.first, grid)[band]
         second = _index(self.second, grid)[band]
+        energy = np.sum(_sample_energy(state, _flux(state)), axis=0)[band]
         for values in (first, second):
-            if np.any(np.abs(np.imag(values)) > 1e-12 * np.real(values)):
-                msg = "the normal-incidence interface model is for lossless media"
+            loss = float(energy @ (np.abs(np.imag(values)) / np.real(values)))
+            if loss > _FACE_LOSS * float(np.sum(energy)):
+                msg = (
+                    "the interface model takes media with real indices: |Im n| / Re n "
+                    f"is {loss / float(np.sum(energy)):.3e} over the plane's energy, "
+                    f"above {_FACE_LOSS:.0e}, so the face is not that of a lossless "
+                    "medium"
+                )
                 raise CouplingError(msg)
         n_1, n_2 = np.real(first), np.real(second)
         transmission = 2 * n_1 / (n_1 + n_2)

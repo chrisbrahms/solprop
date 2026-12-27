@@ -55,14 +55,15 @@ from solprop.crystal.face import sp_frame
 from solprop.crystal.launch import ExternalBeam, LaunchMember
 from solprop.exceptions import TranslationError
 from solprop.grid import FreeGrid, LineGrid, PlaneWaveGrid, TimeGrid
-from solprop.pulses import Pulse, SpatialPulse
+from solprop.pulses import Pulse, SpatialPulse, reaches_window_edge
 from solprop.translate.crystal import crystal_columns
-from solprop.translate.crystal_face import transverse_to_sp
+from solprop.translate.crystal_face import sp_to_transverse, transverse_to_sp
 
 __all__ = [
     "beam_axes",
     "central_polarisation",
     "outside_amplitudes",
+    "refuse_wrap",
     "screen_error",
 ]
 
@@ -289,6 +290,12 @@ def outside_amplitudes(
     )
     eta = np.where(propagating, index[None, :] * cos_theta, 0.0)
     scale = np.sqrt(eta) * profile * jacobian * spectrum[None, :]
+    if isinstance(beam, SpatialPulse) and beam.propz != 0.0:
+        # Carried along the beam's own axis from its waist to the face, less the delay
+        # of the axis at the grid's reference frequency: the pulse stays at t = 0.
+        delay = _inverse_group_velocity(wavenumber, grid)
+        carried = np.where(live, k_z_beam, 0.0) - delay * omega[None, :]
+        scale = scale * np.exp(-1j * carried * beam.propz)
     phase = (_origin_phase(space) * _displacement_phase(space, _displacement(beam)))[
         :, None
     ]
@@ -349,6 +356,98 @@ def screen_error(
     occupied = (power > _OCCUPIED_BIN * np.max(power)) & (omega > 0.0)
     wavenumber = float(np.min((index * omega)[occupied])) / C
     return math.sqrt(square) * tangent / (wavenumber * beam.waist)
+
+
+def _inverse_group_velocity(
+    wavenumber: Float[np.ndarray, " n_omega"], grid: TimeGrid
+) -> float:
+    """Return ``dk/d omega`` of the outside medium at the grid's reference, s/m."""
+    omega = np.asarray(grid.omega, dtype=np.float64)
+    band = np.flatnonzero((wavenumber > 0.0) & np.asarray(grid.active_mask))
+    band = band[np.argsort(omega[band])]
+    slope = np.gradient(wavenumber[band], omega[band])
+    return float(np.interp(grid.omega0, omega[band], slope))
+
+
+def refuse_wrap(
+    member: LaunchMember,
+    formed: Complex[np.ndarray, "n_modes 2 n_omega"],
+    grid: TimeGrid,
+    space: PlaneWaveGrid | FreeGrid,
+    index: Float[np.ndarray, " n_omega"],
+) -> None:
+    """Refuse an outside beam that would wrap round the time or the space window.
+
+    The beam is written in closed form on the columns and bins of a periodic window, so
+    nothing else reports a part that leaves it. The rules are
+    :class:`~solprop.pulses.SpatialPulse`'s own for a moved beam, for every member: the
+    pulse front's delay across the beam's footprint, out to a fluence of 1e-6 of the
+    peak, is at most half the time window, and the fluence at the window's edge is at
+    most 1e-6 of the peak.
+
+    Parameters
+    ----------
+    member : LaunchMember
+        A member launched from outside.
+    formed : numpy.ndarray
+        Its amplitudes (:func:`outside_amplitudes`).
+    grid : TimeGrid
+        The run's temporal grid.
+    space : PlaneWaveGrid or FreeGrid
+        The run's transverse grid; the plane wave has no edge.
+    index : numpy.ndarray
+        The outside medium's real index per bin.
+
+    Raises
+    ------
+    TranslationError
+        For a beam that would wrap.
+    """
+    beam = member.beam
+    if isinstance(space, PlaneWaveGrid) or not isinstance(beam, SpatialPulse):
+        return
+    external = cast("ExternalBeam", member.external)
+    cosine = float(beam_axes(external.angle)[2, 2])
+    sine = math.sqrt(max(1.0 - cosine**2, 0.0))
+    omega = np.asarray(grid.omega, dtype=np.float64)
+    power = np.abs(_temporal_spectrum(member, grid)) ** 2
+    occupied = (power > _OCCUPIED_BIN * np.max(power)) & (omega > 0.0)
+    slowest = float(np.max(index[occupied]))
+    longest = float(np.min((index * omega)[occupied])) / C
+    waist = beam.waist * math.hypot(1.0, 2.0 * beam.propz / (longest * beam.waist**2))
+    width = 2.0 * waist * (math.log(1e6) / 2.0) ** (1.0 / (2.0 * beam.m)) / cosine
+    delay = width * sine * slowest / C
+    span = float(grid.t[-1] - grid.t[0])
+    if delay > span / 2.0:
+        msg = (
+            f"the angle {external.angle!r} rad delays the pulse front by {delay:.3g} s "
+            f"across the beam's footprint, more than half the time window ({span:.3g} "
+            "s), so that the pulse would wrap round it: widen the window, or use a "
+            "smaller beam or angle"
+        )
+        raise TranslationError(msg)
+    # The transverse field, not (b_s, b_p): s and p turn with the azimuth of q.
+    field = sp_to_transverse(formed, index, grid, space)
+    cube = field.reshape(space.n_y, space.n_x, *field.shape[1:])
+    fluence = np.sum(np.abs(np.fft.ifft2(cube, axes=(0, 1))) ** 2, axis=(2, 3))
+    centred = all(
+        abs(shift) < half
+        for shift, half in zip(
+            beam.displacement,
+            (
+                space.radius_x,
+                math.inf if isinstance(space, LineGrid) else space.radius_y,
+            ),
+            strict=True,
+        )
+    )
+    if not centred or reaches_window_edge(fluence, space):
+        msg = (
+            f"the beam from outside, displaced by {beam.displacement} m at "
+            f"{external.angle!r} rad, reaches the window's edge at the face: keep it "
+            "inside the window or widen the grid"
+        )
+        raise TranslationError(msg)
 
 
 def _displacement(beam: object) -> tuple[float, float]:

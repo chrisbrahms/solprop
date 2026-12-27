@@ -175,7 +175,11 @@ from solprop.translate.crystal import (
     crystal_columns,
     product_box,
 )
-from solprop.translate.crystal_external import outside_amplitudes, screen_error
+from solprop.translate.crystal_external import (
+    outside_amplitudes,
+    refuse_wrap,
+    screen_error,
+)
 from solprop.translate.crystal_face import (
     apply_entrance,
     crystal_face_maps,
@@ -581,6 +585,7 @@ def _external(
     index = outside_index(external.outside, grid)
     _refuse_screen(member, grid, space, index, budget)
     formed = outside_amplitudes(member, grid, space, index)
+    refuse_wrap(member, formed, grid, space, index)
     maps = crystal_face_maps(external.outside, tables, grid, space, external.model)
     keep = kept & maps.propagating
     column_weight = np.asarray(space.spectral_weights, dtype=np.float64)

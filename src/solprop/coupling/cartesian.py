@@ -145,29 +145,43 @@ def _shares(
     return (float(np.sum(lost)) / whole if whole > 0 else 0.0), each
 
 
-def _check_flux(
-    before: Float[np.ndarray, "n_in n_omega"],
-    state: SpatialState,
-    after: Float[np.ndarray, "n_out n_omega"],
-    converted: SpatialState,
+def _check_sums(
+    planes: tuple[tuple[Float[np.ndarray, "_ n_omega"], SpatialState], ...],
+    moved: float,
     tolerance: float,
 ) -> None:
-    """Refuse a conversion whose two grids weigh the same waves differently.
+    """Refuse a conversion whose two grids do not sum the same waves alike.
 
-    Both energies are quadratures of one integral over the waves. They part where a p
-    wave's flux per ``|E|^2``, ``1/cos(theta)``, is not resolved, as at a column that
-    happens to lie at grazing. The flux is compared per ``n |E|^2``, which a loss at the
-    window or a fold changes alike on both sides of the ratio.
+    `planes` holds each plane's sample energies and state, the radial one first. Two
+    comparisons, each to `tolerance`:
+
+    - The norm, ``n |E|^2`` summed, beyond what a change of the field by `moved`
+      of its norm, the field left out and the field folded, can make. It fails for a
+      radial field at the edge of its own grid's band, which its nodes do not resolve.
+    - The flux per ``n |E|^2``. It fails where a p wave's ``1/cos(theta)`` is not
+      resolved, as at a column that happens to lie at grazing. Light lost or folded at
+      the window's edge changes both parts of the ratio alike.
     """
-    ratios = []
-    for energy, held in ((before, state), (after, converted)):
+    slack = (2.0 + moved) * moved
+    norms, fluxes = [], []
+    for energy, held in planes:
         grid = held.grid
         weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)
         weights = weights * np.real(_index(held.medium, grid))
         power = np.sum(abs(held.spectrum) ** 2, axis=1) @ weights
-        density = float(held.space.spectral_weights @ power)
-        ratios.append(float(np.sum(energy)) / density if density > 0 else 1.0)
-    error = ratios[1] / ratios[0] - 1.0 if ratios[0] > 0 else 0.0
+        norms.append(float(held.space.spectral_weights @ power))
+        fluxes.append(float(np.sum(energy)))
+    if norms[0] == 0.0 or fluxes[0] == 0.0:
+        return
+    change = norms[1] / norms[0] - 1.0
+    if abs(change) > tolerance + slack:
+        msg = (
+            f"the field's norm changes by {change:.3e} on the Cartesian grid, beyond "
+            f"what its losses allow ({slack:.3e}) by over {tolerance:.1e}: the radial "
+            "grid does not resolve the field. Refine the radial run"
+        )
+        raise CouplingError(msg)
+    error = (fluxes[1] / fluxes[0]) / (1.0 + change) - 1.0
     if abs(error) > tolerance:
         msg = (
             f"the field's flux on the Cartesian grid departs by {error:.3e} from that "
@@ -242,7 +256,8 @@ def to_cartesian(
         Largest share of the field outside the grid's requested half-widths, times the
         number of periods it can fold from (one for a square window), and largest share
         of the energy beyond its band. The two planes' flux per ``n |E|^2`` must also
-        agree to it, which fails for a field that reaches grazing angles. Default 1e-4,
+        agree to it, which fails for a field that reaches grazing angles, and their
+        norms, beyond what the losses allow. Default 1e-4,
         the budget of a hand-over.
 
     Returns
@@ -344,7 +359,13 @@ def to_cartesian(
     converted = state.with_spectrum(spectrum, space=space)
     flux_out = _flux(converted)
     after = _sample_energy(converted, flux_out)
-    _check_flux(before, state, after, converted, tolerance)
+    # By the triangle inequality the norm moves by at most the norms of what was left
+    # out, at the corners and beyond the band, and of what folded.
+    _check_sums(
+        ((before, state), (after, converted)),
+        (1.0 + math.sqrt(images)) * math.sqrt(window_loss) + math.sqrt(band_loss),
+        tolerance,
+    )
     basis = PlaneBasis.of_space(space)
     history = (
         f"to_cartesian: {source!r} -> {space!r}, window loss {window_loss:.3e}, "

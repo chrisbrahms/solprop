@@ -577,3 +577,62 @@ def test_the_screen_is_refused_above_the_launch_budget():
     gaussian = CrystalLaunch((_screen_member(1, 30e-6, 0.05, "s"),))
     with pytest.raises(TranslationError, match="tilt_model='frame'"):
         realise(0.5, gaussian)
+
+
+def _outside(waist, angle, **beam):
+    return CrystalLaunch.external(
+        SpatialPulse(_pulse(), waist, **beam),
+        angle=(angle, 0.0),
+        polarisation="s",
+        outside=AIR,
+        model="reflectionless",
+    )
+
+
+def test_a_beam_that_would_wrap_is_refused():
+    # In time: the front of a beam at theta arrives x sin(theta) / c late across its
+    # footprint; at 0.2 rad and 200 um off the axis, 133 fs. In space: a displaced beam
+    # at the edge, one a whole period away, which returns to the centre, and a wide one
+    # on the axis. Each is written in closed form on periodic axes, so nothing cut from
+    # the field would show it.
+    fine = LineGrid(1e-3, 2700)
+    with pytest.raises(TranslationError, match="delays the pulse front"):
+        _realise(_outside(300e-6, 0.2), fine)
+    coarse = LineGrid(1e-3, 256)
+    for beam in ({"displacement": (0.9e-3, 0.0)}, {"displacement": (2e-3, 0.0)}):
+        with pytest.raises(TranslationError, match="reaches the window's edge"):
+            _realise(_outside(100e-6, 0.0, **beam), coarse)
+    with pytest.raises(TranslationError, match="reaches the window's edge"):
+        _realise(_outside(600e-6, 0.0), coarse)
+    # The same beams inside the window are launched whole.
+    realised, _ = _realise(_outside(100e-6, 0.0, displacement=(0.6e-3, 0.0)), coarse)
+    assert realised.external[0].before == pytest.approx(ENERGY, rel=1e-12)
+
+
+@pytest.mark.parametrize("angle", [0.0, 0.12])
+@pytest.mark.parametrize("propz", [-1.5e-3, 1.5e-3])
+def test_a_beam_past_its_waist_is_the_waist_beam_carried_along_its_axis(angle, propz):
+    # Going propz along the axis u is propz cos(theta) along z and propz sin(theta)
+    # along x: the beam at its waist, carried by exp(-i k_z propz cos(theta)) and moved
+    # back by -propz sin(theta), less the vacuum delay propz / c of the axis.
+    space = LineGrid(200e-6, 512)
+    index = outside_index(AIR, GRID)
+    waist, carried = (
+        outside_amplitudes(
+            _outside(20e-6, angle, propz=z).members[0], GRID, space, index
+        )
+        for z in (0.0, propz)
+    )
+    omega = np.asarray(GRID.omega)
+    stored = np.asarray(space.k_x)[:, None]
+    k_z = np.sqrt(np.maximum((omega / C) ** 2 - stored**2, 0.0))
+    phase = (
+        k_z * propz * math.cos(angle)
+        - stored * propz * math.sin(angle)
+        - omega * propz / C
+    )
+    expected = waist * np.exp(-1j * phase)[:, None, :]
+    size = np.max(np.abs(waist))
+    # The delay's numerical derivative rounds at 1e-14 relative, on a phase of 1e4 rad.
+    assert np.max(np.abs(carried - expected)) < 1e-9 * size
+    assert np.max(np.abs(carried - waist)) > 0.1 * size
