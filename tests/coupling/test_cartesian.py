@@ -281,6 +281,41 @@ def test_a_weak_wing_lost_to_the_window_shows_in_its_own_share():
     )
 
 
+def test_a_flux_the_grids_do_not_resolve_is_refused():
+    # A p wave's flux per |E|^2 goes as 1/cos(theta). A focus of half a wavelength fills
+    # the propagating disc to its rim, where neither grid's sum resolves that weight:
+    # the energies differ by 0.3 % at a period of 20 wavelengths, with nothing outside
+    # the window or beyond the band. A period whose twentieth column lies at grazing
+    # raises it by 9 % instead. At two wavelengths the rim is dark.
+    wavelength = 800e-9
+    grid = _grid()
+    source = RadialGrid(10 * wavelength, 128)
+    r = np.asarray(source.r)[:, None, None]
+    line = np.exp(-(((grid.omega - grid.omega0) / (0.01 * grid.omega0)) ** 2))
+
+    def focus(waist):
+        samples = 1e9 * np.exp(-((r / waist) ** 2)) * line * grid.active_mask
+        return FieldPlane.from_samples(
+            samples.astype(complex),
+            grid,
+            PlaneGeometry(0.0),
+            exterior="zero",
+            space=source,
+            medium=SpatialMedium(),
+        )
+
+    for mismatch, gain in ((1e-6, 8.9e-2), (1e-3, -2.6e-3)):
+        half = 10 * wavelength * (1 + mismatch)
+        space = FreeGrid(half, 64, half, 64)
+        with pytest.raises(CouplingError, match="grazing angles"):
+            to_cartesian(focus(0.5 * wavelength), space)
+        _, report = to_cartesian(focus(0.5 * wavelength), space, tolerance=0.2)
+        assert max(report.window_loss, report.band_loss) < 1e-12
+        assert report.energy_out / report.energy_in - 1 == pytest.approx(gain, rel=0.1)
+        _, report = to_cartesian(focus(2 * wavelength), space)
+        assert report.energy_out == pytest.approx(report.energy_in, rel=1e-6)
+
+
 def test_what_cannot_be_converted_is_refused():
     plane = _plane(RADIAL)
     with pytest.raises(CouplingError, match="takes a radial plane"):

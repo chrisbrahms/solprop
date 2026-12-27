@@ -145,6 +145,39 @@ def _shares(
     return (float(np.sum(lost)) / whole if whole > 0 else 0.0), each
 
 
+def _check_flux(
+    before: Float[np.ndarray, "n_in n_omega"],
+    state: SpatialState,
+    after: Float[np.ndarray, "n_out n_omega"],
+    converted: SpatialState,
+    tolerance: float,
+) -> None:
+    """Refuse a conversion whose two grids weigh the same waves differently.
+
+    Both energies are quadratures of one integral over the waves. They part where a p
+    wave's flux per ``|E|^2``, ``1/cos(theta)``, is not resolved, as at a column that
+    happens to lie at grazing. The flux is compared per ``n |E|^2``, which a loss at the
+    window or a fold changes alike on both sides of the ratio.
+    """
+    ratios = []
+    for energy, held in ((before, state), (after, converted)):
+        grid = held.grid
+        weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind)
+        weights = weights * np.real(_index(held.medium, grid))
+        power = np.sum(abs(held.spectrum) ** 2, axis=1) @ weights
+        density = float(held.space.spectral_weights @ power)
+        ratios.append(float(np.sum(energy)) / density if density > 0 else 1.0)
+    error = ratios[1] / ratios[0] - 1.0 if ratios[0] > 0 else 0.0
+    if abs(error) > tolerance:
+        msg = (
+            f"the field's flux on the Cartesian grid departs by {error:.3e} from that "
+            f"on the radial one, above {tolerance:.1e}: it reaches grazing angles, "
+            "where the grids do not resolve it. Collimate the beam on the radial plane "
+            "first"
+        )
+        raise CouplingError(msg)
+
+
 def _images(space: FreeGrid, radius: float) -> int:
     """Return the most periodic images of one node inside a centred disc, at least one.
 
@@ -208,7 +241,9 @@ def to_cartesian(
     tolerance : float, optional
         Largest share of the field outside the grid's requested half-widths, times the
         number of periods it can fold from (one for a square window), and largest share
-        of the energy beyond its band. Default 1e-4, the budget of a hand-over.
+        of the energy beyond its band. The two planes' flux per ``n |E|^2`` must also
+        agree to it, which fails for a field that reaches grazing angles. Default 1e-4,
+        the budget of a hand-over.
 
     Returns
     -------
@@ -220,7 +255,8 @@ def to_cartesian(
     ------
     CouplingError
         If the plane is not radial or has no medium, `space` is not a Cartesian grid,
-        the tolerance is not a share, or either share exceeds it.
+        the tolerance is not a share, either share exceeds it, or the two
+        grids' flux of the same waves differs by more than it.
 
     Examples
     --------
@@ -298,14 +334,17 @@ def to_cartesian(
         )
         raise CouplingError(msg)
 
-    n_pol = state.n_pol
-    spectrum = np.zeros((space.n_columns, n_pol, grid.n_omega), dtype=np.complex128)
+    spectrum = np.zeros(
+        (space.n_columns, state.n_pol, grid.n_omega), dtype=np.complex128
+    )
     flat = nodal[:, :, active].reshape(source.n_r, -1)
     spectrum[:, :, active] = _columns(flat, source, space).reshape(
-        space.n_columns, n_pol, active.size
+        space.n_columns, state.n_pol, active.size
     )
     converted = state.with_spectrum(spectrum, space=space)
     flux_out = _flux(converted)
+    after = _sample_energy(converted, flux_out)
+    _check_flux(before, state, after, converted, tolerance)
     basis = PlaneBasis.of_space(space)
     history = (
         f"to_cartesian: {source!r} -> {space!r}, window loss {window_loss:.3e}, "
@@ -324,7 +363,7 @@ def to_cartesian(
     )
     report = CartesianReport(
         float(np.sum(before)),
-        float(np.sum(_sample_energy(converted, flux_out))),
+        float(np.sum(after)),
         window_loss,
         band_loss,
         grid.omega[band],
