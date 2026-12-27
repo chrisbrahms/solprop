@@ -26,17 +26,26 @@ grid's quadrature (a few per cent of the share), and refused above a tolerance.
 import dataclasses
 import math
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 from jaxtyping import Complex, Float
 from scipy.special import j0
 
 from solprop import fourier
-from solprop.coupling.elements import _flux, _index, _sample_energy, _to_field
+from solprop.coupling.elements import (
+    SpatialState,
+    _flux,
+    _flux_weights,
+    _index,
+    _sample_energy,
+    _to_field,
+)
 from solprop.coupling.plane import FieldPlane, PlaneBasis, PlaneMetric
 from solprop.coupling.transport import _state
 from solprop.exceptions import CouplingError
 from solprop.grid import FreeGrid, LineGrid, RadialGrid
+from solprop.spatial import SpatialFlux
 
 __all__ = ["CartesianReport", "to_cartesian"]
 
@@ -94,6 +103,36 @@ def _outside_rectangle(
         for half in (half_x, half_y)
     )
     return np.minimum(1.0, arcs)
+
+
+def _outside_band(
+    state: SpatialState, flux: SpatialFlux, half_x: float, half_y: float
+) -> Float[np.ndarray, "n_columns n_omega"]:
+    r"""Return the fraction of each radial sample's vector flux beyond a rectangle.
+
+    The field points one way all round a ring, so its split into s and p, whose fluxes
+    per ``|E|^2`` are ``Y_s`` and ``Y_p``, turns with the azimuth. Over the arcs lost,
+    of half-angles ``a_x`` and ``a_y`` about the two axes, the flux integrates to
+
+    .. math:: \frac{2}{\pi}(a_x + a_y) + \frac{\sin 2a_x - \sin 2a_y}{\pi}
+        \frac{Y_p - Y_s}{Y_p + Y_s}\frac{|E_x|^2 - |E_y|^2}{|E_x|^2 + |E_y|^2}
+
+    of the ring's own. The second term is zero for a square band. A scalar plane is
+    polarised along x.
+    """
+    q = cast("RadialGrid", state.space).k_r
+    a_x, a_y = (np.arccos(np.minimum(1.0, half / q)) for half in (half_x, half_y))
+    arcs = _outside_rectangle(q, half_x, half_y)
+    # Where the arcs meet the whole ring is lost.
+    skew = np.where(arcs < 1.0, np.sin(2.0 * a_x) - np.sin(2.0 * a_y), 0.0) / math.pi
+    across, along = _flux_weights(state, flux, slice(None))
+    total = along + across
+    power = abs(state.spectrum) ** 2
+    density = np.sum(power, axis=1)
+    balance = 2.0 * power[:, 0] - density  # |E_x|^2 - |E_y|^2
+    lean = np.divide(along - across, total, out=np.zeros_like(total), where=total > 0)
+    lean *= np.divide(balance, density, out=np.zeros_like(density), where=density > 0)
+    return arcs[:, None] + skew[:, None] * lean
 
 
 def _shares(
@@ -204,11 +243,14 @@ def to_cartesian(
     weights = fourier.energy_weights(grid.n_omega, grid.dt, kind=grid.kind) * index
     content = source.radial_weights[:, None] * weights * np.sum(abs(nodal) ** 2, axis=1)
     beyond = _outside_rectangle(source.r, space.radius_x, space.radius_y)
-    before = _sample_energy(state, _flux(state))
+    flux = _flux(state)
+    before = _sample_energy(state, flux)
     step_x, step_y = (float(axis[1] - axis[0]) for axis in (space.x, space.y))
-    steep = _outside_rectangle(source.k_r, math.pi / step_x, math.pi / step_y)
+    steep = _outside_band(state, flux, math.pi / step_x, math.pi / step_y)
     window_loss, window_spectrum = _shares(beyond @ content, np.sum(content, axis=0))
-    band_loss, band_spectrum = _shares(steep @ before, np.sum(before, axis=0))
+    band_loss, band_spectrum = _shares(
+        np.sum(steep * before, axis=0), np.sum(before, axis=0)
+    )
     if window_loss > tolerance:
         msg = (
             f"{window_loss:.3e} of the field lies outside the Cartesian window of "
@@ -233,7 +275,7 @@ def to_cartesian(
         space.n_columns, n_pol, active.size
     )
     converted = state.with_spectrum(spectrum, space=space)
-    flux = _flux(converted)
+    flux_out = _flux(converted)
     basis = PlaneBasis.of_space(space)
     history = (
         f"to_cartesian: {source!r} -> {space!r}, window loss {window_loss:.3e}, "
@@ -245,14 +287,14 @@ def to_cartesian(
         samples=fourier.spectrum_to_optics(converted.spectrum, kind=grid.kind),
         units="V/m",
         basis=basis,
-        metric=PlaneMetric.from_flux(flux),
+        metric=PlaneMetric.from_flux(flux_out),
         nodal=None,
         analytic=None,
         provenance=plane.provenance.then(history),
     )
     report = CartesianReport(
         float(np.sum(before)),
-        float(np.sum(_sample_energy(converted, flux))),
+        float(np.sum(_sample_energy(converted, flux_out))),
         window_loss,
         band_loss,
         grid.omega[band],

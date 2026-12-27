@@ -14,7 +14,7 @@ import dataclasses
 
 import numpy as np
 import pytest
-from scipy.special import erf
+from scipy.special import erf, j0
 
 from solprop.constants import C
 from solprop.coupling import (
@@ -170,6 +170,43 @@ def test_waves_beyond_the_band_are_measured_and_left_out():
     assert report.band_loss == pytest.approx(expected, rel=4e-2)
     # Left out, not folded back: the energy falls by about the share.
     assert report.energy_out < report.energy_in
+
+
+@pytest.mark.parametrize(
+    ("jones", "balance"),
+    [((1.0,), 1.0), ((0.0, 1.0), -1.0), ((1.0, 1.0j), 0.0), ((1.0, 0.5j), 0.6)],
+)
+def test_the_band_loss_of_a_steep_ring_depends_on_its_polarisation(jones, balance):
+    # A ring at 30 degrees, cut at q/2 in x and not in y: two thirds of the circle is
+    # lost, and the lost arcs lie round the x axis, where light along x is a p wave and
+    # carries 1/cos(theta) of |E|^2 against cos(theta) for an s wave. Integrated over
+    # the arcs, the lost share of the flux is
+    #   2/3 + balance (sqrt(3) / (2 pi)) sin^2(theta) / (1 + cos^2(theta)):
+    # 0.706 along x, 0.627 along y. The ring's width, 5 % of q, sets the tolerance.
+    grid = _grid()
+    source = RadialGrid(30e-6, 96)
+    space = FreeGrid(24e-6, 30, 24e-6, 96)
+    q = 2 * np.pi / (space.x[1] - space.x[0])
+    omega0 = 2 * q * C  # sin(theta) = 1/2 in vacuum
+    omega = np.where(grid.active_mask, grid.omega, 0.0)
+    r = np.asarray(source.r)
+    profile = j0(q * r) * np.exp(-((r / 10e-6) ** 2))
+    line = np.exp(-(((omega - omega0) / (0.01 * omega0)) ** 2)) * grid.active_mask
+    plane = FieldPlane.from_samples(
+        1e9 * profile[:, None, None] * np.array(jones, complex)[None, :, None] * line,
+        grid,
+        PlaneGeometry(0.0),
+        exterior="zero",
+        space=source,
+        medium=SpatialMedium(),
+    )
+    _, report = to_cartesian(plane, space, tolerance=0.9)
+    expected = 2 / 3 + balance * np.sqrt(3) / (2 * np.pi) / 7
+    assert report.band_loss == pytest.approx(expected, abs=5e-3)
+    # What the conversion left out, counted on the Cartesian columns.
+    assert 1 - report.energy_out / report.energy_in == pytest.approx(
+        report.band_loss, abs=1e-2
+    )
 
 
 def test_a_weak_wing_lost_to_the_window_shows_in_its_own_share():
