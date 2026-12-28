@@ -345,6 +345,11 @@ class EnvelopePlasmaAssembly:
                 "envelope plasma assembly needs unique labelled channels"
             )
 
+    @property
+    def drude(self) -> np.ndarray:  # numpydoc ignore=RT01
+        """The multiplier of the Drude drive, s^2; a solid's adds damping."""
+        return self.factors.drude
+
 
 def assembly_record(
     assembly: EnvelopePlasmaAssembly, omega: Float[np.ndarray, " n_omega"]
@@ -366,6 +371,14 @@ def assembly_record(
     """
     factors = assembly.factors
     active_omega = omega[factors.active]
+    if hasattr(assembly.channels[0], "laws"):
+        # Prototype: the laws' own representation is the record.
+        return {
+            "model": "solid-prototype",
+            "carrier_policy": factors.carrier_policy,
+            "omega0": factors.omega0,
+            "laws": repr(assembly.channels[0].laws),
+        }
     return {
         "model": "frozen-cycle-instantaneous-isotropic-v1",
         "carrier_policy": factors.carrier_policy,

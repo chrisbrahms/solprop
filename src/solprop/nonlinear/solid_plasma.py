@@ -1,0 +1,171 @@
+# SPDX-FileCopyrightText: 2026 John C. Travers and contributors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+r"""Ionisation of a solid on an envelope grid (PROTOTYPE for SEP 5).
+
+Written by Claude. The rates and avalanche laws are optmat's
+(``optmat.solid.ionisation``); this module integrates the carriers along time and forms
+the two currents. It keeps the free-carrier density n and, for the dynamical avalanche,
+the carriers' kinetic energy density u:
+
+.. math::
+
+    \dot n &= W(1 - n/N_0) + \Gamma n - n/\tau_t \\
+    \dot u &= P n - \Gamma \epsilon_c n - u/\tau_t
+
+with W the photoionisation rate, Gamma the impact rate per electron, P the Drude power
+per electron and epsilon_c the critical energy. Working with u and not the mean energy
+u/n avoids the singular 1/n of Deziel et al.'s Eq. 8, to which it is equivalent.
+
+The impact ionisation pays with energy the Drude current already absorbed, so only
+photoionisation enters the loss current.
+"""
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import numpy as np
+from scipy.constants import e
+
+from solprop.nonlinear.responses import ResponseTraits
+
+if TYPE_CHECKING:
+    from optmat.solid.ionisation import SolidIonisation
+
+__all__ = ["SolidPlasmaResponse", "carrier_density"]
+
+
+@dataclass(frozen=True, eq=False)
+class SolidPlasmaResponse:
+    """Free carriers of a solid: photoionisation, avalanche, Drude current and loss.
+
+    Attributes
+    ----------
+    laws : optmat.solid.ionisation.SolidIonisation
+        The local laws of the material at the carrier wavelength.
+    species : str or None
+        Component label; None takes the medium's only one.
+    traits : ResponseTraits
+        Envelope grids only.
+    """
+
+    laws: "SolidIonisation"
+    species: str | None = None
+    traits: ResponseTraits = field(
+        default=ResponseTraits("memory", ("envelope",), "vector_isotropic", ()),
+        init=False,
+    )
+
+    @property
+    def gas(self) -> str:  # numpydoc ignore=RT01
+        """The material's name, under the attribute the gas responses use."""
+        return self.laws.material
+
+
+def _cumulative(values: np.ndarray, dt: float) -> np.ndarray:
+    """Return the running trapezoid integral along the last axis, from zero."""
+    result = np.zeros_like(values)
+    np.cumsum(
+        0.5 * dt * (values[..., 1:] + values[..., :-1]), axis=-1, out=result[..., 1:]
+    )
+    return result
+
+
+def carrier_density(
+    laws: "SolidIonisation", amplitude: np.ndarray, rate: np.ndarray, dt: float
+) -> np.ndarray:
+    """Integrate the free-carrier density along the last axis.
+
+    Parameters
+    ----------
+    laws : optmat.solid.ionisation.SolidIonisation
+        The material's laws.
+    amplitude : numpy.ndarray
+        Norm of the complex envelope, V/m, time last.
+    rate : numpy.ndarray
+        Photoionisation rate at those amplitudes, m^-3 s^-1.
+    dt : float
+        Time spacing, s.
+
+    Returns
+    -------
+    numpy.ndarray
+        Density in m^-3, zero at the first sample.
+    """
+    from optmat.solid.ionisation import (  # noqa: PLC0415 - optmat is lazy
+        DynamicalAvalanche,
+        SimpleAvalanche,
+    )
+
+    if isinstance(laws.avalanche, DynamicalAvalanche):
+        return _dynamical_density(laws, amplitude, rate, dt)
+    # Linear in n while impact ionisation is not itself depleted (n << N0), so one
+    # integrating factor solves it exactly up to the quadrature.
+    growth = -rate / laws.density - 1 / laws.trapping_time
+    if isinstance(laws.avalanche, SimpleAvalanche):
+        growth = growth + laws.simple_impact_rate(amplitude)
+    exponent = _cumulative(growth, dt)
+    return np.exp(exponent) * _cumulative(rate * np.exp(-exponent), dt)
+
+
+def _dynamical_density(
+    laws: "SolidIonisation", amplitude: np.ndarray, rate: np.ndarray, dt: float
+) -> np.ndarray:
+    """Integrate density and kinetic energy density by Heun's method."""
+    power = laws.heating_power(amplitude)
+    critical = laws.critical_energy(amplitude)
+    removal = 1 / laws.trapping_time
+
+    def slopes(n: np.ndarray, u: np.ndarray, i: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return the time derivatives at sample i."""
+        mean = u / np.maximum(n, 1.0)
+        impacts = laws.dynamical_impact_rate(mean, amplitude[..., i]) * n
+        production = rate[..., i] * (1 - n / laws.density)
+        return (
+            production + impacts - removal * n,
+            power[..., i] * n - impacts * critical[..., i] - removal * u,
+        )
+
+    density = np.zeros_like(rate)
+    n, u = np.zeros(rate.shape[:-1]), np.zeros(rate.shape[:-1])
+    for i in range(rate.shape[-1] - 1):
+        dn, du = slopes(n, u, i)
+        n1, u1 = np.maximum(n + dt * dn, 0), np.maximum(u + dt * du, 0)
+        dn1, du1 = slopes(n1, u1, i + 1)
+        n = np.maximum(n + 0.5 * dt * (dn + dn1), 0)
+        u = np.maximum(u + 0.5 * dt * (du + du1), 0)
+        density[..., i + 1] = n
+    return density
+
+
+def solid_currents(
+    laws: "SolidIonisation", field_t: np.ndarray, rate: np.ndarray, dt: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the density, the undamped Drude drive and the ionisation loss current.
+
+    Parameters
+    ----------
+    laws : optmat.solid.ionisation.SolidIonisation
+        The material's laws.
+    field_t : numpy.ndarray
+        Complex envelope in V/m, shape ``(..., n_pol, n_to)``.
+    rate : numpy.ndarray
+        Photoionisation rate, m^-3 s^-1, shape ``(..., n_to)``.
+    dt : float
+        Time spacing, s.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Density in m^-3; (e^2/m) n a in A m^-2 s^-1; and the current J with
+        Re(a* J)/2 = gap * W, in A m^-2.
+    """
+    square = np.sum(np.abs(field_t) ** 2, axis=-2)
+    density = carrier_density(laws, np.sqrt(square), rate, dt)
+    drive = e**2 / laws.drude_mass * density[..., None, :] * field_t
+    produced = rate * (1 - density / laws.density)
+    per_square = np.divide(
+        produced, square, out=np.zeros_like(square), where=square > 0
+    )
+    return density, drive, 2 * laws.gap * per_square[..., None, :] * field_t

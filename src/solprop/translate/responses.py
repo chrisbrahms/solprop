@@ -60,6 +60,7 @@ from solprop.nonlinear.responses import (
     PlasmaResponse,
     mixture_filter,
 )
+from solprop.nonlinear.solid_plasma import SolidPlasmaResponse
 from solprop.physdata.mixtures import Mixture
 from solprop.physdata.nonlinear_data import ElectronicRegions
 from solprop.physdata.species import Species
@@ -103,6 +104,12 @@ from solprop.translate.raman import (
     build_raman_kernels,
     check_periodic_window,
     decay_rate_profiles,
+)
+from solprop.translate.solid_plasma import (
+    SolidPlasmaAssembly,
+    SolidPlasmaChannel,
+    damping_factor,
+    solid_rate_table,
 )
 from solprop.translate.spatial import SeparableOperator, separable_values
 
@@ -2718,8 +2725,46 @@ def _plasma_integral(
     return design_running_integral(grid, responses[0].integration)
 
 
+def _compile_solid(
+    responses: tuple[object, ...],
+    material: _MaterialProfiles,
+    build: _ResponseBuild,
+    shock: bool,
+) -> SolidPlasmaAssembly:
+    """Compile the one solid ionisation response a problem may have (prototype)."""
+    if len(responses) != 1 or len(material.labels) != 1:
+        raise TranslationError("a solid's ionisation takes one material, on its own")
+    response = responses[0]
+    assert isinstance(response, SolidPlasmaResponse)
+    assert isinstance(build.grid, EnvelopeGrid)
+    laws = response.laws
+    if not math.isclose(laws.omega, build.grid.omega0, rel_tol=1e-3):
+        raise TranslationError(
+            "the solid's ionisation laws are for another carrier wavelength"
+        )
+
+    def constant(value: float) -> PiecewiseChebyshev:
+        return profile_table(
+            as_profile(value, (0.0, math.inf)), 0.0, build.span, tol=build.tol
+        )
+
+    channel = SolidPlasmaChannel(
+        material.labels[0],
+        laws,
+        solid_rate_table(laws, build.field_range),
+        constant(laws.density),
+        constant(0.0),
+    )
+    factors = source_factors(build.grid, shock=shock)
+    return SolidPlasmaAssembly(
+        (channel,),  # type: ignore[arg-type]
+        factors,
+        damping=damping_factor(build.grid.omega, factors.active, laws.collision_time),
+    )
+
+
 def _compile_envelope_channels(
-    responses: tuple[EnvelopePlasmaResponse, ...],
+    responses: tuple[EnvelopePlasmaResponse | SolidPlasmaResponse, ...],
     material: _MaterialProfiles,
     densities: Mapping[str, PiecewiseChebyshev],
     build: _ResponseBuild,
@@ -2734,6 +2779,8 @@ def _compile_envelope_channels(
         return None
     if not isinstance(build.grid, EnvelopeGrid):
         raise TranslationError("envelope plasma requires an EnvelopeGrid")
+    if any(isinstance(response, SolidPlasmaResponse) for response in responses):
+        return _compile_solid(responses, material, build, shock)
     channels = []
     for response in responses:
         label = _response_label(response, material)
@@ -3138,7 +3185,11 @@ def compile_responses(
         density=total_density,
         labels=material.labels,
         species_names=material.names,
-        species_densities=density_tables,
+        # The solid's statistics count its own ionisable units: its medium has the
+        # dimensionless density 1.
+        species_densities=(compiled_envelope.channels[0].density,)
+        if isinstance(compiled_envelope, SolidPlasmaAssembly)
+        else density_tables,
         envelope_plasma=compiled_envelope,
         prefactor_representation=_prefactor_kind(constant, expansion is not None)
         if supplied is None
@@ -3216,7 +3267,7 @@ def _declared(
     tuple[KerrResponse, ...],
     tuple[PlasmaResponse, ...],
     tuple[RamanResponse, ...],
-    tuple[EnvelopePlasmaResponse, ...],
+    tuple[EnvelopePlasmaResponse | SolidPlasmaResponse, ...],
     tuple[DispersiveKerrResponse, ...],
 ]:
     """Sort a declared set into the responses the translation layer compiles.
@@ -3242,6 +3293,7 @@ def _declared(
             KerrResponse
             | PlasmaResponse
             | EnvelopePlasmaResponse
+            | SolidPlasmaResponse
             | RamanResponse
             | DispersiveKerrResponse,
         ):
@@ -3266,7 +3318,7 @@ def _declared(
         )
         label = response.species
         if label is None and isinstance(
-            response, PlasmaResponse | EnvelopePlasmaResponse
+            response, PlasmaResponse | EnvelopePlasmaResponse | SolidPlasmaResponse
         ):
             label = (
                 response.gas.name
@@ -3299,7 +3351,7 @@ def _declared(
             )
             raise TranslationError(msg)
         if grid.periodic and isinstance(
-            response, PlasmaResponse | EnvelopePlasmaResponse
+            response, PlasmaResponse | EnvelopePlasmaResponse | SolidPlasmaResponse
         ):
             msg = (
                 f"{type(response).__name__} of {label!r} integrates a free-electron "
@@ -3316,7 +3368,7 @@ def _declared(
         tuple(
             value
             for value in found.values()
-            if isinstance(value, EnvelopePlasmaResponse)
+            if isinstance(value, EnvelopePlasmaResponse | SolidPlasmaResponse)
         ),
         tuple(
             value

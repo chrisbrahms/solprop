@@ -329,7 +329,7 @@ class StageSource:
                 assert self._last_envelope is not None
                 drive, loss, _, _ = self._last_envelope
                 factors = responses.envelope_plasma.factors
-                spectrum += factors.drude * to_frequency(
+                spectrum += responses.envelope_plasma.drude * to_frequency(
                     drive, grids.crop_index, kind=self._kind
                 )
                 spectrum += factors.loss * to_frequency(
@@ -491,7 +491,7 @@ class StageSource:
                 if responses.envelope_plasma is not None:
                     drive, loss = self._envelope_sources(field_t, bundle)
                     factors = responses.envelope_plasma.factors
-                    scratch[rows] += factors.drude * to_frequency(
+                    scratch[rows] += responses.envelope_plasma.drude * to_frequency(
                         drive, grids.crop_index, kind=self._kind
                     )
                     scratch[rows] += factors.loss * to_frequency(
@@ -624,7 +624,7 @@ class StageSource:
             if envelope:
                 assert responses.envelope_plasma is not None
                 factors = responses.envelope_plasma.factors
-                spectrum += factors.drude * to_frequency(
+                spectrum += responses.envelope_plasma.drude * to_frequency(
                     drives[0], grids.crop_index, kind=self._kind
                 )
                 spectrum += factors.loss * to_frequency(

@@ -28,6 +28,7 @@ from jaxtyping import Bool, Complex, Float, Int
 
 from solprop.exceptions import BackendError
 from solprop.nonlinear.ionisation import RunningIntegral
+from solprop.nonlinear.solid_plasma import carrier_density, solid_currents
 from solprop.translate.envelope_plasma import (
     CycleIntegralData,
     EnvelopePlasmaAssembly,
@@ -38,6 +39,7 @@ from solprop.translate.responses import (
     PlasmaChannel,
     PlasmaCoefficients,
 )
+from solprop.translate.solid_plasma import SolidPlasmaAssembly
 from solprop.translate.stage import StageScalars
 
 __all__ = [
@@ -656,6 +658,11 @@ def envelope_sources(
         Drude drive in A m^-2 s^-1 and loss current in A m^-2, each with the
         field's shape. Projection and temporal FFT follow this function.
     """
+    if isinstance(assembly, SolidPlasmaAssembly):
+        channel = assembly.channels[0]
+        rate = channel.rate(np.linalg.norm(field_t, axis=-2))
+        _, drive, loss = solid_currents(channel.laws, field_t, rate, dt)
+        return drive * window, loss * window
     drive = np.zeros_like(field_t)
     loss = np.zeros_like(field_t)
     for channel, density, initial in zip(
@@ -755,6 +762,17 @@ def envelope_populations(
         Final fractions and peak cycle-averaged rates in s^-1, both shaped
         (n_channels, n_nodes). Every call scans the supplied field afresh.
     """
+    if isinstance(assembly, SolidPlasmaAssembly):
+        # The largest density in the pulse, not the one left behind: traps empty it.
+        channel = assembly.channels[0]
+        amplitude = np.linalg.norm(field_t, axis=-2)
+        rate = channel.rate(amplitude)
+        density = carrier_density(channel.laws, amplitude, rate, dt)
+        return (
+            np.minimum(density.max(axis=-1), channel.laws.density)[None]
+            / channel.laws.density,
+            rate.max(axis=-1)[None],
+        )
     fractions = np.empty((len(assembly.channels), len(field_t)))
     peaks = np.empty_like(fractions)
     for index, (channel, initial) in enumerate(
