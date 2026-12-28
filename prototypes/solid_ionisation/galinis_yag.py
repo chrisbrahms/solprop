@@ -37,6 +37,7 @@ from solprop.physdata.glasses import SellmeierGlass
 from solprop.physdata.nonlinear_data import chi3_from_n2
 from solprop.pulses import GaussianPulse, SpatialPulse
 from solprop.spatial import SpatialMedium
+from solprop.spatial_absorber import SpatialAbsorber
 from solprop.stats import StatsSpec
 from solprop.stepper import PIController
 
@@ -63,6 +64,8 @@ parser.add_argument("--planes", type=int, default=240)
 parser.add_argument("--band", type=float, nargs=2, default=(400e-9, 2.5e-6))
 parser.add_argument("--window", type=float, default=6e-12)
 parser.add_argument("--backend", default="numpy_ref")
+parser.add_argument("--absorber", type=float, help="cone half-angle absorbed, rad, air")
+parser.add_argument("--collar", type=float, default=0.3, help="with --absorber")
 options = parser.parse_args()
 if options.output.exists():
     parser.error(f"{options.output} exists; it is not overwritten")
@@ -102,7 +105,9 @@ result = prop_free(
     EnvelopeGrid.from_limits(
         options.length, wavelength, tuple(options.band), options.window, thg=False
     ),
-    RadialGrid(options.radius, options.n_r),
+    RadialGrid(options.radius, options.n_r)
+    if options.absorber is None
+    else RadialGrid(options.radius, options.n_r, collar_fraction=options.collar),
     SpatialMedium(yag),
     responses,
     SpatialPulse(
@@ -125,7 +130,10 @@ result = prop_free(
         ionisation_field_range=None if options.avalanche == "off" else (1e8, 5e10),
     ),
     noise=None,
-    # Conical light leaves through the absorbing edge; the share is in the energy loss.
+    # Without --absorber the edge is a wall: conical light comes back from it.
+    spatial_absorber=None
+    if options.absorber is None
+    else SpatialAbsorber(angle=options.absorber),
     boundary_check=BoundaryCheck(transverse_budget=1e-2),
     output=options.output,
 )
