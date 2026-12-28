@@ -7,23 +7,16 @@ Written by Claude. Saves, for every plane: intensity against time on the axis, l
 carrier density on the axis (recomputed there, as on_axis.py does), energy, beam width,
 beam-integrated spectrum and the complex field spectrum on the axis; and the (r, t)
 intensity near 3, 6 and 10 mm.
-Give the run's own --avalanche, --mass, --scale, --tau and --no-drude.
+Give the run's own --set, --avalanche, --mass, --scale, --tau and --no-drude.
 """
 
 import argparse
-import dataclasses
 from pathlib import Path
 
 import h5py
 import numpy as np
-from optmat.solid.ionisation import (
-    DynamicalAvalanche,
-    KeldyshRate,
-    NoAvalanche,
-    SimpleAvalanche,
-    solid_ionisation,
-)
-from scipy.constants import c, e, epsilon_0, m_e
+from galinis_laws import INDEX, add_arguments, carrier_laws
+from scipy.constants import c, epsilon_0
 
 from solprop.nonlinear.solid_plasma import carrier_density
 from solprop.output import HDF5Output
@@ -36,38 +29,13 @@ from solprop.processing.beams import (
 from solprop.spatial import on_axis_field
 from solprop.translate.solid_plasma import solid_rate_table
 
-AVALANCHES = {
-    "none": NoAvalanche(),
-    "simple": SimpleAvalanche(),
-    "old": SimpleAvalanche(corrected=False),
-    "dre": DynamicalAvalanche(),
-}
 parser = argparse.ArgumentParser()
 parser.add_argument("run", type=Path)
 parser.add_argument("processed", type=Path)
-parser.add_argument("--avalanche", choices=[*AVALANCHES, "off"], default="old")
-parser.add_argument("--mass", type=float, default=1.0)
-parser.add_argument("--scale", type=float, default=2.0)
-parser.add_argument("--tau", type=float, default=0.1e-15)
-parser.add_argument("--no-drude", action="store_true")
+add_arguments(parser)
 options = parser.parse_args()
-INDEX = 1.8148
-wavelength = 1055e-9
-laws = None
-if options.avalanche != "off":
-    laws = dataclasses.replace(
-        solid_ionisation("YAG", wavelength, avalanche=AVALANCHES[options.avalanche]),
-        photoionisation=KeldyshRate(
-            wavelength, 6.5 * e, options.mass * m_e, options.scale
-        ),
-        gap=6.5 * e,
-        reduced_mass=options.mass * m_e,
-        # 5.669/5.6 gives their printed cross-section; as in galinis_yag.py.
-        drude_mass=(1e9 if options.no_drude else 5.669 / 5.6) * m_e,
-        density=2.1e28,
-        collision_time=options.tau,
-        trapping_time=1e-12,
-    )
+laws = carrier_laws(options)
+if laws is not None:
     table = solid_rate_table(laws, (1e8, 5e10))
 
 power, density, spectra, axial, maps = [], [], [], [], {}

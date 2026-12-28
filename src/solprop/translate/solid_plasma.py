@@ -103,7 +103,9 @@ class SolidPlasmaChannel:
         if isinstance(law, SimpleAvalanche):
             heating = float(laws.heating_power(1.0))
             linear = heating / laws.gap
-            if law.corrected:
+            if law.coefficient is not None:
+                linear = float(laws.simple_impact_rate(1.0))
+            elif law.corrected:
                 rest = float(laws.critical_energy(0.0))
                 linear = np.log(2) * heating / rest
                 quiver = e**2 / (4 * laws.reduced_mass * laws.omega**2) / laws.gap

@@ -63,8 +63,9 @@ def _run(backend, avalanche, energy, jones=None, **changes):
         SimpleAvalanche(),
         SimpleAvalanche(corrected=False),
         SimpleAvalanche(saturates=False),
+        SimpleAvalanche(coefficient=0.7e-4, index=1.8),
     ],
-    ids=["none", "corrected", "old", "unsaturated"],
+    ids=["none", "corrected", "old", "unsaturated", "coefficient"],
 )
 def test_native_matches_reference(avalanche, energy):
     """Fields and the density statistic agree to far below the step tolerance."""

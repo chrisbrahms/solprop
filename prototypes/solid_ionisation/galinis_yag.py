@@ -16,19 +16,12 @@ Raw output (full fields) goes to an HDF5 file.
 """
 
 import argparse
-import dataclasses
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-from optmat.solid.ionisation import (
-    DynamicalAvalanche,
-    KeldyshRate,
-    NoAvalanche,
-    SimpleAvalanche,
-    solid_ionisation,
-)
-from scipy.constants import c, e, m_e
+from galinis_laws import INDEX, WAVELENGTH, add_arguments, carrier_laws
+from scipy.constants import c
 
 from solprop.driver import SimulationSettings, prop_free
 from solprop.driver.simulation import BoundaryCheck
@@ -43,22 +36,12 @@ from solprop.spatial_absorber import SpatialAbsorber
 from solprop.stats import StatsSpec
 from solprop.stepper import PIController
 
-AVALANCHES = {
-    "none": NoAvalanche(),
-    "simple": SimpleAvalanche(),
-    "old": SimpleAvalanche(corrected=False),
-    "dre": DynamicalAvalanche(),
-}
 parser = argparse.ArgumentParser()
 parser.add_argument("output", type=Path)
 parser.add_argument("--energy", type=float, default=8.8e-6, help="outside, J")
 parser.add_argument("--spot", type=float, default=28.7e-6, help="FWHM diameter, m")
 parser.add_argument("--length", type=float, default=1.2e-2)
-parser.add_argument("--avalanche", choices=[*AVALANCHES, "off"], default="old")
-parser.add_argument("--no-drude", action="store_true", help="carriers carry no current")
-parser.add_argument("--mass", type=float, default=1.0)
-parser.add_argument("--scale", type=float, default=2.0)
-parser.add_argument("--tau", type=float, default=0.1e-15)
+add_arguments(parser)
 parser.add_argument("--n-r", type=int, default=600)
 parser.add_argument("--radius", type=float, default=300e-6)
 parser.add_argument("--rtol", type=float, default=1e-4)
@@ -72,7 +55,7 @@ options = parser.parse_args()
 if options.output.exists():
     parser.error(f"{options.output} exists; it is not overwritten")
 
-wavelength = 1055e-9
+wavelength = WAVELENGTH
 yag = SellmeierGlass(
     poles=((2.28200, np.sqrt(0.01185)), (3.27644, np.sqrt(282.734))),
     name="YAG",
@@ -81,27 +64,15 @@ yag = SellmeierGlass(
     citation="doi:10.1364/AO.37.004933",
 )
 index = float(np.real(yag.index(2 * np.pi * c / wavelength)))
-if abs(index - 1.8148) > 1e-3:
+if abs(index - INDEX) > 1e-3:
     parser.error(f"YAG's index at 1055 nm came out as {index}")
 inside = options.energy * 4 * index / (1 + index) ** 2
 # Their polarisation is 2 n0 n2 with n0 = 1.74, driving a field of index 1.815.
 responses = [KerrResponse(chi3_from_n2(6.5e-20 * 1.74 / index, index), thg=False)]
-if options.avalanche != "off":
-    laws = dataclasses.replace(
-        solid_ionisation("YAG", wavelength, avalanche=AVALANCHES[options.avalanche]),
-        photoionisation=KeldyshRate(
-            wavelength, 6.5 * e, options.mass * m_e, options.scale
-        ),
-        gap=6.5 * e,
-        reduced_mass=options.mass * m_e,
-        # 5.669/5.6 gives their printed cross-section, 5.6e-22 m^2.
-        # A very heavy carrier neither defocuses nor absorbs (nor drives avalanche).
-        drude_mass=(1e9 if options.no_drude else 5.669 / 5.6) * m_e,
-        density=2.1e28,
-        collision_time=options.tau,
-        trapping_time=1e-12,
-    )
+laws = carrier_laws(options)
+if laws is not None:
     responses.append(SolidPlasmaResponse(laws))
+    print(laws)
 
 started = perf_counter()
 result = prop_free(
