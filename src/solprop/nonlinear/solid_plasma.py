@@ -11,9 +11,10 @@ the carriers' kinetic energy density u:
 
 .. math::
 
-    \dot n &= W(1 - n/N_0) + \Gamma n - n/\tau_t \\
+    \dot n &= (W + \Gamma n)(1 - n/N_0) - n/\tau_t \\
     \dot u &= P n - \Gamma \epsilon_c n - u/\tau_t
 
+where the factor on Gamma n applies to a saturating simple avalanche only,
 with W the photoionisation rate, Gamma the impact rate per electron, P the Drude power
 per electron and epsilon_c the critical energy. Working with u and not the mean energy
 u/n avoids the singular 1/n of Deziel et al.'s Eq. 8, to which it is equivalent.
@@ -100,13 +101,54 @@ def carrier_density(
 
     if isinstance(laws.avalanche, DynamicalAvalanche):
         return _dynamical_density(laws, amplitude, rate, dt)
-    # Linear in n while impact ionisation is not itself depleted (n << N0), so one
-    # integrating factor solves it exactly up to the quadrature.
-    growth = -rate / laws.density - 1 / laws.trapping_time
-    if isinstance(laws.avalanche, SimpleAvalanche):
-        growth = growth + laws.simple_impact_rate(amplitude)
+    removal = 1 / laws.trapping_time
+    if not isinstance(laws.avalanche, SimpleAvalanche):
+        return _linear(rate, -rate / laws.density - removal, dt)
+    impact = laws.simple_impact_rate(amplitude)
+    if not laws.avalanche.saturates:
+        return _linear(rate, impact - rate / laws.density - removal, dt)
+    # With m = n / (1 - n/N0), dn/dt = (W + G n)(1 - n/N0) - n/tau becomes
+    # dm/dt = W + (G + W/N0) m - (m/tau)(1 + m/N0): linear in m but for the last
+    # factor, which is close to one while few units are ionised. It is iterated.
+    density = np.zeros_like(rate)
+    for _ in range(3):
+        left = np.maximum(1 - density / laws.density, 0.5)
+        m = _linear(rate, impact + rate / laws.density - removal / left, dt)
+        density = m / (1 + m / laws.density)
+    # The rows where that fails (~ means "not", so an overflow is caught too) are
+    # stepped in time instead: slower, but good up to full ionisation.
+    strong = ~(np.max(density, axis=-1) < 0.1 * laws.density)
+    if np.any(strong):
+        density[strong] = laws.density * _saturating_share(
+            rate[strong] / laws.density, impact[strong], removal, dt
+        )
+    return density
+
+
+def _saturating_share(
+    rate: np.ndarray, impact: np.ndarray, removal: float, dt: float
+) -> np.ndarray:
+    """Step dx/dt = (w + G x)(1 - x) - x/tau by the exponential Rosenbrock rule."""
+    share = np.zeros_like(rate)
+    x = np.zeros(rate.shape[:-1])
+    w = 0.5 * (rate[..., 1:] + rate[..., :-1])
+    g = 0.5 * (impact[..., 1:] + impact[..., :-1])
+    for i in range(rate.shape[-1] - 1):
+        slope = (w[..., i] + g[..., i] * x) * (1 - x) - removal * x
+        jacobian = g[..., i] * (1 - 2 * x) - w[..., i] - removal
+        step = jacobian * dt
+        small = np.abs(step) < 1e-8
+        x = x + dt * slope * np.where(
+            small, 1.0, np.expm1(step) / np.where(small, 1.0, step)
+        )
+        share[..., i + 1] = x
+    return share
+
+
+def _linear(source: np.ndarray, growth: np.ndarray, dt: float) -> np.ndarray:
+    """Solve dn/dt = source + growth * n from zero with one integrating factor."""
     exponent = _cumulative(growth, dt)
-    return np.exp(exponent) * _cumulative(rate * np.exp(-exponent), dt)
+    return np.exp(exponent) * _cumulative(source * np.exp(-exponent), dt)
 
 
 def _dynamical_density(

@@ -39,7 +39,7 @@ from solprop.stepper import PIController
 AVALANCHES = {
     "none": NoAvalanche(),
     "simple": SimpleAvalanche(),
-    "old": SimpleAvalanche(corrected=False),
+    "old": SimpleAvalanche(corrected=False, saturates=False),
     "dre": DynamicalAvalanche(),
 }
 parser = argparse.ArgumentParser()

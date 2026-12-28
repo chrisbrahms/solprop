@@ -26,7 +26,9 @@ parser.add_argument("runs", type=Path, nargs="+")
 parser.add_argument("--planes", type=float, nargs="+", help="mm")
 options = parser.parse_args()
 laws = dataclasses.replace(
-    solid_ionisation("SiO2", 800e-9, avalanche=SimpleAvalanche(corrected=False)),
+    solid_ionisation(
+        "SiO2", 800e-9, avalanche=SimpleAvalanche(corrected=False, saturates=False)
+    ),
     photoionisation=KeldyshRate(800e-9, 9 * e, 0.64 * m_e, 2.0),
     reduced_mass=0.64 * m_e,
     density=2.1e28,

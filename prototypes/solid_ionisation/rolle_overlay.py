@@ -44,7 +44,10 @@ for item, colour in zip(options.runs, colours, strict=False):
     axes[1].plot(z[:n], density[:n], colour, lw=1.3)
 axes[0].set(xlim=(0.3, 1.05), ylim=(0, 80), ylabel="on-axis peak intensity (TW/cm²)")
 axes[1].set(
-    xlim=(0.3, 1.05), ylim=(15, 22), xlabel="z (cm)", ylabel="log₁₀ on-axis peak density (cm⁻³)"
+    xlim=(0.3, 1.05),
+    ylim=(15, 22),
+    xlabel="z (cm)",
+    ylabel="log₁₀ on-axis peak density (cm⁻³)",
 )
 axes[0].set_title(
     "Silica: this prototype (colour) over Rolle 2014 Fig. 3a,c (grey/black)"

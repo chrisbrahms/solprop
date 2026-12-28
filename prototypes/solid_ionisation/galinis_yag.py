@@ -67,7 +67,13 @@ if options.output.exists():
     parser.error(f"{options.output} exists; it is not overwritten")
 
 wavelength = 1055e-9
-yag = SellmeierGlass(poles=((2.28200, np.sqrt(0.01185)), (3.27644, np.sqrt(282.734))))
+yag = SellmeierGlass(
+    poles=((2.28200, np.sqrt(0.01185)), (3.27644, np.sqrt(282.734))),
+    name="YAG",
+    source="Zelmon 1998",
+    wavelength_range=(0.4e-6, 5e-6),
+    citation="doi:10.1364/AO.37.004933",
+)
 index = float(np.real(yag.index(2 * np.pi * c / wavelength)))
 if abs(index - 1.8148) > 1e-3:
     parser.error(f"YAG's index at 1055 nm came out as {index}")
@@ -81,8 +87,9 @@ if options.avalanche != "off":
         ),
         gap=6.5 * e,
         reduced_mass=options.mass * m_e,
+        # 5.669/5.6 gives their printed cross-section, 5.6e-22 m^2.
         # A very heavy carrier neither defocuses nor absorbs (nor drives avalanche).
-        drude_mass=(1e9 if options.no_drude else 1.0) * m_e,
+        drude_mass=(1e9 if options.no_drude else 5.669 / 5.6) * m_e,
         density=2.1e28,
         collision_time=options.tau,
         trapping_time=1e-12,

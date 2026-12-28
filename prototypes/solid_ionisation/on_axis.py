@@ -33,7 +33,9 @@ parser.add_argument("processed", type=Path)
 parser.add_argument("--avalanche", choices=("old", "none"), default="old")
 options = parser.parse_args()
 avalanche = (
-    NoAvalanche() if options.avalanche == "none" else SimpleAvalanche(corrected=False)
+    NoAvalanche()
+    if options.avalanche == "none"
+    else SimpleAvalanche(corrected=False, saturates=False)
 )
 laws = dataclasses.replace(
     solid_ionisation("SiO2", 800e-9, avalanche=avalanche),

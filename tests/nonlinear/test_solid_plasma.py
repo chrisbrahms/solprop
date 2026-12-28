@@ -3,12 +3,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Prototype checks of the solid's carriers and of its two currents' energy balance."""
 
+import dataclasses
+
 import numpy as np
 import pytest
+from scipy.constants import c, e, epsilon_0, m_e
+from scipy.integrate import solve_ivp
 
 pytest.importorskip("optmat.solid.ionisation")
 
-from optmat.solid.ionisation import SimpleAvalanche, solid_ionisation
+from optmat.solid.ionisation import KeldyshRate, SimpleAvalanche, solid_ionisation
 
 from solprop.nonlinear.solid_plasma import carrier_density, solid_currents
 from solprop.translate.solid_plasma import damping_factor
@@ -45,9 +49,40 @@ def test_drude_absorption_is_the_heating_power():
 
 def test_simple_avalanche_closed_form():
     """A constant field and rate grow as (W/G)(exp(G t) - 1)."""
-    laws = solid_ionisation("Al2O3", 800e-9, avalanche=SimpleAvalanche())
+    laws = solid_ionisation("Al2O3", 800e-9, avalanche=SimpleAvalanche(saturates=False))
     a = np.full(T.shape, 1e10)
     rate = np.full(T.shape, 1e36)
     growth = float(laws.simple_impact_rate(1e10)) - 1e36 / laws.density
     expected = 1e36 / growth * np.expm1(growth * (T - T[0]))
     np.testing.assert_allclose(carrier_density(laws, a, rate, DT), expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("peak", "bound"), [(2.4e16, 0.002), (2.8e16, 0.01), (5e16, 0.01), (2e17, 0.02)]
+)
+def test_saturating_avalanche_against_direct_integration(peak, bound):
+    """Galinis 2015's Eq. 5 for a 1.3 ps pulse, from 1 % to nearly full ionisation."""
+    laws = dataclasses.replace(
+        solid_ionisation("YAG", 1055e-9, avalanche=SimpleAvalanche(corrected=False)),
+        photoionisation=KeldyshRate(1055e-9, 6.5 * e, m_e, 2.0),
+        gap=6.5 * e,
+        density=2.1e28,
+        collision_time=0.1e-15,
+        trapping_time=1e-12,
+    )
+    t = np.linspace(-2.5e-12, 2.5e-12, 8001)
+    top = np.sqrt(2 * peak / (1.8148 * epsilon_0 * c))
+    a = top * np.exp(-2 * np.log(2) * (t / 1.3e-12) ** 2)
+    rate, impact = laws.photoionisation.rate(a), laws.simple_impact_rate(a)
+
+    def slope(time, share):
+        w, g = np.interp(time, t, rate), np.interp(time, t, impact)
+        return (w / 2.1e28 + g * share) * (1 - share) - share / 1e-12
+
+    reference = solve_ivp(
+        slope, (t[0], t[-1]), [0.0], "LSODA", t, rtol=1e-9, atol=1e-16, max_step=2e-15
+    ).y[0]
+    share = carrier_density(laws, a, rate, t[1] - t[0]) / 2.1e28
+    assert reference.max() > 0.005
+    np.testing.assert_allclose(share.max(), reference.max(), rtol=bound)
+    np.testing.assert_allclose(share, reference, atol=bound * reference.max())
