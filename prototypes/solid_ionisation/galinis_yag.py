@@ -115,6 +115,9 @@ result = prop_free(
         dz_init=1e-6,
         dz_max=5e-5,
         backend=options.backend,
+        # All radial nodes in one chunk: split ones miss native's BLAS transform and run
+        # ten times slower at 600 nodes and 8192 frequencies.
+        node_budget=2**34 if options.backend == "native" else None,
         stats=StatsSpec(
             names=("energy", "peak_intensity", "fwhm_r")
             + (() if options.avalanche == "off" else ("electron_density",))
