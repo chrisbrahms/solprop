@@ -978,6 +978,9 @@ void GeneralWorkspace::allocate_envelope_plasma(const std::size_t chunk_rows,
         RealView("solprop_native.envelope.drude_factor", problem_.dims.n_omega);
     envelope_loss_factor_ =
         ComplexView("solprop_native.envelope.loss_factor", problem_.dims.n_omega);
+    if (!problem_.plasma.solid.empty())
+      solid_drude_factor_ =
+          ComplexView("solprop_native.solid.drude_factor", problem_.dims.n_omega);
     for (std::size_t index = 0; index < envelope_streams_.size(); ++index) {
       auto& stream = envelope_streams_[index];
       const auto label =
@@ -1397,6 +1400,9 @@ void GeneralWorkspace::upload() {
                 problem_.plasma.envelope_drude_factor);
     copy_vector(execution_space_, envelope_loss_factor_,
                 problem_.plasma.envelope_loss_factor);
+    if (!problem_.plasma.solid.empty())
+      copy_vector(execution_space_, solid_drude_factor_,
+                  problem_.plasma.solid_drude_factor);
   }
   copy_vector(execution_space_, active_mask_, problem_.grid.active_mask);
   copy_vector(execution_space_, norm_mask_, problem_.grid.norm_mask);
@@ -2125,7 +2131,8 @@ std::map<std::string, std::size_t> GeneralWorkspace::base_memory_ledger() const 
       {"envelope_cycles",
        bytes(envelope_rule_nodes_, envelope_rule_weights_, envelope_moments_,
              envelope_rates_, envelope_exposure_)},
-      {"envelope_factors", bytes(envelope_drude_factor_, envelope_loss_factor_)},
+      {"envelope_factors", bytes(envelope_drude_factor_, envelope_loss_factor_,
+                                   solid_drude_factor_)},
       {"envelope_status",
        bytes(envelope_failures_, envelope_status_, envelope_host_status_)},
       {"radial_blas_buffers", bytes(radial_blas_input_, radial_blas_output_)},

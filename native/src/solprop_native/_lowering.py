@@ -54,6 +54,7 @@ from solprop.translate.linop import power_weight_at
 from solprop.translate.problem import PropagationProblem
 from solprop.translate.routes import CrystalRoute, GeneralRoute, flux_of
 from solprop.translate.run_request import RunRequest
+from solprop.translate.solid_plasma import SolidPlasmaAssembly
 from solprop.translate.stage import StageTerms
 from solprop.transverse_monitor import TransverseEdge
 
@@ -1297,6 +1298,9 @@ def _lower_envelope(native: _core.Problem, problem: PropagationProblem) -> None:
     assembly = problem.responses.envelope_plasma
     if assembly is None:
         return
+    if isinstance(assembly, SolidPlasmaAssembly):
+        _lower_solid(native, assembly)
+        return
     nodes = np.zeros((len(assembly.channels), 4, 512))
     weights = np.zeros_like(nodes)
     for channel_index, channel in enumerate(assembly.channels):
@@ -1308,6 +1312,28 @@ def _lower_envelope(native: _core.Problem, problem: PropagationProblem) -> None:
     native.plasma.envelope_rule_weights = weights
     native.plasma.envelope_drude_factor = assembly.factors.drude
     native.plasma.envelope_loss_factor = assembly.factors.loss
+
+
+def _lower_solid(native: _core.Problem, assembly: SolidPlasmaAssembly) -> None:
+    """Fill a solid's constants and damped factor (PROTOTYPE, solprop SEP 5)."""
+    values = assembly.channels[0].native_constants()
+    if values is None:
+        raise BackendError(
+            "solprop-native has no dynamical avalanche in a solid; use numpy_ref"
+        )
+    nodes, weights = np.zeros((1, 4, 512)), np.zeros((1, 4, 512))
+    for level in range(4):  # unused by a solid, but the seam checks they are rules
+        order = 64 << level
+        nodes[0, level, :order], weights[0, level, :order] = (
+            np.polynomial.legendre.leggauss(order)
+        )
+    native.plasma.envelope = True
+    native.plasma.envelope_rule_nodes = nodes
+    native.plasma.envelope_rule_weights = weights
+    native.plasma.envelope_drude_factor = assembly.factors.drude
+    native.plasma.envelope_loss_factor = assembly.factors.loss
+    native.plasma.solid = np.asarray(values, dtype=np.float64)
+    native.plasma.solid_drude_factor = np.ascontiguousarray(assembly.drude)
 
 
 def _lower_channels(native: _core.Problem, problem: PropagationProblem) -> None:

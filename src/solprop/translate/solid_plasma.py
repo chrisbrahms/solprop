@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.constants import e
 
 from solprop._ownership import frozen_copy
 from solprop.nonlinear.solid_plasma import SolidPlasmaResponse
@@ -82,11 +83,50 @@ class SolidPlasmaChannel:
         """The gap, J."""
         return self.laws.gap
 
+    @property
+    def charge_mass_ratio(self) -> float:  # numpydoc ignore=RT01
+        """The Drude drive's e^2/m, C^2/kg."""
+        return e**2 / self.laws.drude_mass
+
+    def native_constants(self) -> tuple[float, ...] | None:
+        """Return the native kernel's eight numbers, or None for an unsupported law.
+
+        The impact rate is written ``c1 a^2 / (1 + c2 a^2)``: the heating power is
+        proportional to a^2, and so is the quiver energy in the critical energy.
+        """
+        from optmat.solid.ionisation import (  # noqa: PLC0415 - optmat is lazy
+            NoAvalanche,
+            SimpleAvalanche,
+        )
+
+        laws, law = self.laws, self.laws.avalanche
+        linear = quiver = 0.0
+        if isinstance(law, SimpleAvalanche):
+            heating = float(laws.heating_power(1.0))
+            linear = heating / laws.gap
+            if law.corrected:
+                rest = float(laws.critical_energy(0.0))
+                linear = np.log(2) * heating / rest
+                quiver = e**2 / (4 * laws.reduced_mass * laws.omega**2) / laws.gap
+        elif not isinstance(law, NoAvalanche):
+            return None
+        return (
+            self.charge_mass_ratio,
+            2 * laws.gap,
+            float(linear),
+            float(quiver),
+            laws.density,
+            1 / laws.trapping_time,
+            float(isinstance(law, SimpleAvalanche) and law.saturates),
+            float(isinstance(law, SimpleAvalanche)),
+        )
+
 
 @dataclass(frozen=True, eq=False)
 class SolidPlasmaAssembly(EnvelopePlasmaAssembly):
     """The envelope plasma's assembly for one solid, with Drude damping."""
 
+    channels: tuple[SolidPlasmaChannel, ...]  # type: ignore[assignment]
     damping: np.ndarray = field(kw_only=True)
 
     def __post_init__(self) -> None:

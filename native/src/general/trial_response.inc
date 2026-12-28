@@ -2220,6 +2220,78 @@ void GeneralWorkspace::envelope_cycle(const std::size_t channel,
       Kokkos::subview(envelope_exposure_, rows, Kokkos::ALL()), problem_.grid.dt_fine);
 }
 
+// PROTOTYPE (solprop SEP 5). A solid's photoionisation rate per volume at each node
+// into `envelope_rates_`, and its carrier density into `envelope_exposure_`.
+void GeneralWorkspace::solid_carriers(const std::size_t node_count,
+                                      const ComplexView2& field_rows,
+                                      const std::size_t n_pol) {
+  // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+  const auto field = field_rows;
+  const auto parameters = channel_parameters_;
+  const auto coefficients = channel_coefficients_;
+  const auto rates = envelope_rates_;
+  const auto density = envelope_exposure_;
+  const auto squares = envelope_moments_;
+  const auto n_to = problem_.dims.n_to;
+  const double dt = problem_.grid.dt_fine;
+  const SolidLaws laws = solid_laws(problem_.plasma.solid);
+  launch::parallel_for(
+      "solprop_native.solid.carriers",
+      // Dynamic: the nodes near the axis take more passes than the wings.
+      Kokkos::RangePolicy<ExecutionSpace, Kokkos::Schedule<Kokkos::Dynamic>>(
+          response_space_for(node_count), 0, node_count, Kokkos::ChunkSize(4)),
+      KOKKOS_LAMBDA(const std::size_t node) {
+        for (std::size_t time = 0; time < n_to; ++time) {
+          double square = 0.0;
+          for (std::size_t pol = 0; pol < n_pol; ++pol) {
+            const auto value = field(node * n_pol + pol, time);
+            square += value.real() * value.real() + value.imag() * value.imag();
+          }
+          squares(0, node, time) = square;
+          rates(node, time) = ionisation_rate(
+              Kokkos::sqrt(square), coefficients, parameters(0, 0), parameters(0, 1),
+              parameters(0, 2), parameters(0, 3), parameters(0, 4),
+              static_cast<std::size_t>(parameters(0, 5)),
+              static_cast<std::size_t>(parameters(0, 6)));
+        }
+        solid_density(
+            laws, n_to, dt, [&](const std::size_t time) { return rates(node, time); },
+            [&](const std::size_t time) { return squares(0, node, time); },
+            [&](const std::size_t time) -> double& { return density(node, time); });
+      });
+}
+
+// A solid's Drude drive and photoionisation loss current, as `solid_currents`.
+void GeneralWorkspace::solid_population(const std::size_t node_count) {
+  const auto n_pol = problem_.effective_node_pol();
+  solid_carriers(node_count, node_complex_, n_pol);
+  const auto rates = envelope_rates_;
+  const auto density = envelope_exposure_;
+  const auto squares = envelope_moments_;
+  const auto field = node_complex_;
+  const auto window = time_window_;
+  const auto drive = envelope_streams_[0].node;
+  const auto loss = envelope_streams_[1].node;
+  const SolidLaws laws = solid_laws(problem_.plasma.solid);
+  launch::parallel_for(
+      "solprop_native.solid.currents",
+      Range2(response_space_for(node_count), {0, 0},
+             {node_count, problem_.dims.n_to}),
+      KOKKOS_LAMBDA(const std::size_t node, const std::size_t time) {
+        const double square = squares(0, node, time);
+        const double n = density(node, time);
+        const double produced = rates(node, time) * (1.0 - n / laws.units);
+        const double drude = window(time) * laws.drive * n;
+        const double work =
+            square > 0.0 ? window(time) * laws.twice_gap * (produced / square) : 0.0;
+        for (std::size_t pol = 0; pol < n_pol; ++pol) {
+          const auto row = node * n_pol + pol;
+          drive(row, time) = drude * field(row, time);
+          loss(row, time) = work * field(row, time);
+        }
+      });
+}
+
 // One channel's exposure and peak cycle-averaged rate at each node of `field`
 // (`envelope_cycle`), into the rows of `statistics` from `first_node`.
 void GeneralWorkspace::envelope_statistics(const std::size_t channel,
@@ -2228,10 +2300,15 @@ void GeneralWorkspace::envelope_statistics(const std::size_t channel,
                                            const RealView2& statistics,
                                            const ComplexView2& field,
                                            const std::size_t n_pol) {
-  envelope_cycle(channel, node_count, field, n_pol);
+  const bool solid = !problem_.plasma.solid.empty();
+  if (solid)
+    solid_carriers(node_count, field, n_pol);
+  else
+    envelope_cycle(channel, node_count, field, n_pol);
   const auto rates = envelope_rates_;
   const auto exposure = envelope_exposure_;
   const auto n_to = problem_.dims.n_to;
+  const double units = solid ? problem_.plasma.solid[4] : 1.0;
   launch::parallel_for(
       "solprop_native.envelope.population_statistics",
       Kokkos::RangePolicy<ExecutionSpace>(response_space_for(node_count), 0,
@@ -2240,7 +2317,16 @@ void GeneralWorkspace::envelope_statistics(const std::size_t channel,
         double peak = 0.0;
         for (std::size_t time = 0; time < n_to; ++time)
           peak = Kokkos::max(peak, rates(node, time));
-        statistics(first_node + node, 2 * channel) = exposure(node, n_to - 1);
+        if (solid) {
+          // The largest density in the pulse, as the exposure giving that fraction.
+          double largest = 0.0;
+          for (std::size_t time = 0; time < n_to; ++time)
+            largest = Kokkos::max(largest, exposure(node, time) / units);
+          statistics(first_node + node, 2 * channel) =
+              -Kokkos::log1p(-Kokkos::min(largest, 1.0));
+        } else {
+          statistics(first_node + node, 2 * channel) = exposure(node, n_to - 1);
+        }
         statistics(first_node + node, 2 * channel + 1) = peak;
       });
 }
@@ -2294,8 +2380,11 @@ void GeneralWorkspace::envelope_response(const std::size_t stage,
                                          const std::size_t first_node,
                                          const std::size_t node_count,
                                          const TransverseChunk* chunk) {
-  for (std::size_t channel = 0; channel < problem_.plasma.n_channels; ++channel)
-    envelope_population(channel, stage, node_count);
+  if (!problem_.plasma.solid.empty())
+    solid_population(node_count);
+  else
+    for (std::size_t channel = 0; channel < problem_.plasma.n_channels; ++channel)
+      envelope_population(channel, stage, node_count);
   for (auto& stream : envelope_streams_) {
     if (problem_.slab_geometry()) {
       // As the polarisation: the chunk's y rows, zero beyond a final partial chunk.

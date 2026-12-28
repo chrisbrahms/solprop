@@ -62,6 +62,7 @@ parser.add_argument("--rtol", type=float, default=1e-4)
 parser.add_argument("--planes", type=int, default=240)
 parser.add_argument("--band", type=float, nargs=2, default=(400e-9, 2.5e-6))
 parser.add_argument("--window", type=float, default=6e-12)
+parser.add_argument("--backend", default="numpy_ref")
 options = parser.parse_args()
 if options.output.exists():
     parser.error(f"{options.output} exists; it is not overwritten")
@@ -113,7 +114,7 @@ result = prop_free(
         save_planes=np.arange(1, options.planes + 1) * options.length / options.planes,
         dz_init=1e-6,
         dz_max=5e-5,
-        backend="numpy_ref",
+        backend=options.backend,
         stats=StatsSpec(
             names=("energy", "peak_intensity", "fwhm_r")
             + (() if options.avalanche == "off" else ("electron_density",))

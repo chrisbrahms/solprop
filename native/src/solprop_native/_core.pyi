@@ -267,6 +267,10 @@ class Problem:
 
         envelope_loss_factor: npt.NDArray[np.complex128]
 
+        solid: npt.NDArray[np.float64]
+
+        solid_drude_factor: npt.NDArray[np.complex128]
+
         charge_mass_ratio: float
 
         ionisation_potential: float

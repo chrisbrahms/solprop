@@ -256,6 +256,12 @@ struct Problem {
     std::vector<double> envelope_rule_nodes, envelope_rule_weights,
         envelope_drude_factor;
     std::vector<Complex> envelope_loss_factor;
+    // PROTOTYPE (solprop SEP 5): a solid's carriers, empty for a gas. Eight numbers:
+    // drive e^2/m, twice the gap, the impact rate's c1 and c2 in c1 a^2/(1 + c2 a^2),
+    // units per volume, removal rate, one where the avalanche saturates, and one where
+    // there is an avalanche; and the damped Drude multiplier per coarse bin.
+    std::vector<double> solid;
+    std::vector<Complex> solid_drude_factor;
     double charge_mass_ratio{};
     double ionisation_potential{};
     double log_field_min{};
@@ -678,6 +684,8 @@ struct Problem {
                     E::of("n_channels"), E::fixed(4), E::fixed(512)),
       fields::array("envelope_drude_factor", &G::envelope_drude_factor, E::any()),
       fields::array("envelope_loss_factor", &G::envelope_loss_factor, E::any()),
+      fields::array("solid", &G::solid, E::any()),
+      fields::array("solid_drude_factor", &G::solid_drude_factor, E::any()),
       fields::value("charge_mass_ratio", &G::charge_mass_ratio),
       fields::value("ionisation_potential", &G::ionisation_potential),
       fields::value("log_field_min", &G::log_field_min),

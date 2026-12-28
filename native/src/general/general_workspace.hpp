@@ -772,6 +772,9 @@ public:
            !held_radial() && !problem_.transform.projection_coarse_matrix.empty();
   }
   void held_radial_projection(std::size_t first_node, std::size_t node_count);
+  void solid_carriers(std::size_t node_count, const ComplexView2& field_rows,
+                      std::size_t n_pol);
+  void solid_population(std::size_t node_count);
   void envelope_cycle(std::size_t channel, std::size_t node_count,
                       const ComplexView2& field_rows, std::size_t n_pol);
   void envelope_statistics(std::size_t channel, std::size_t first_node,
@@ -1157,6 +1160,7 @@ public:
   IndexView envelope_failures_, envelope_status_;
   Kokkos::View<std::size_t*, Layout, Kokkos::HostSpace> envelope_host_status_;
   RealView envelope_drude_factor_;
+  ComplexView solid_drude_factor_;
   ComplexView envelope_loss_factor_;
   ByteView active_mask_, norm_mask_;
   // solprop SEP 55: a general modal route's channel mask, one row per state column,

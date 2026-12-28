@@ -228,6 +228,8 @@ void GeneralWorkspace::envelope_transform() {
   const auto projected = projected_spectrum_;
   const auto coarse = projected_coarse_spectrum_;
   const auto drude_factor = envelope_drude_factor_;
+  const auto damped_factor = solid_drude_factor_;
+  const bool damped = !problem_.plasma.solid.empty();
   const auto loss_factor = envelope_loss_factor_;
   const auto crop = crop_index_;
   launch::parallel_for(
@@ -235,6 +237,15 @@ void GeneralWorkspace::envelope_transform() {
       Range2(execution_space_, {0, 0}, {projected.extent(0), problem_.dims.n_omega}),
       KOKKOS_LAMBDA(const std::size_t column, const std::size_t omega) {
         const auto index = crop(omega);
+        if (damped) {
+          projected(column, index) += damped_factor(omega) * drive(column, index) +
+                                      loss_factor(omega) * loss(column, index);
+          if (!coarse.empty())
+            coarse(column, index) +=
+                damped_factor(omega) * coarse_drive(column, index) +
+                loss_factor(omega) * coarse_loss(column, index);
+          return;
+        }
         projected(column, index) += drude_factor(omega) * drive(column, index) +
                                     loss_factor(omega) * loss(column, index);
         if (!coarse.empty())

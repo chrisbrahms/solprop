@@ -107,6 +107,10 @@ void Problem::validate() const {
     require(plasma.envelope_drude_factor.size() == dims.n_omega &&
                 plasma.envelope_loss_factor.size() == dims.n_omega,
             "envelope current factors require (n_omega,)");
+    require(plasma.solid.empty() ||
+                (plasma.solid.size() == 8 && plasma.n_channels == 1 &&
+                 plasma.solid_drude_factor.size() == dims.n_omega),
+            "a solid's carriers require eight numbers, one channel and (n_omega,)");
   }
 }
 

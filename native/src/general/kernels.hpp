@@ -35,6 +35,7 @@
 #include "solprop_native/response/coupled_flow.hpp"
 #include "solprop_native/response/dispersive.hpp"
 #include "solprop_native/response/envelope_plasma.hpp"
+#include "solprop_native/response/solid_plasma.hpp"
 #include "solprop_native/response/far_field.hpp"
 #include "solprop_native/response/flow_functions.hpp"
 #include "solprop_native/response/general_modal.hpp"

@@ -2044,7 +2044,9 @@ class CompiledResponses:
     @property
     def population_channels(
         self,
-    ) -> tuple[PlasmaChannel | EnvelopePlasmaChannel, ...]:  # numpydoc ignore=RT01
+    ) -> tuple[
+        PlasmaChannel | EnvelopePlasmaChannel | SolidPlasmaChannel, ...
+    ]:  # numpydoc ignore=RT01
         """Labelled population channels in material order.
 
         Field channels or envelope channels. Their stage density and initial
@@ -2757,7 +2759,7 @@ def _compile_solid(
     )
     factors = source_factors(build.grid, shock=shock)
     return SolidPlasmaAssembly(
-        (channel,),  # type: ignore[arg-type]
+        (channel,),
         factors,
         damping=damping_factor(build.grid.omega, factors.active, laws.collision_time),
     )
@@ -3230,7 +3232,7 @@ def compile_responses(
 
 
 def _check_population_declarations(
-    envelope: tuple[EnvelopePlasmaResponse, ...],
+    envelope: tuple[EnvelopePlasmaResponse | SolidPlasmaResponse, ...],
     kerr: tuple[KerrResponse, ...],
 ) -> None:
     """Reject contradictory source declarations before expensive compilation."""
