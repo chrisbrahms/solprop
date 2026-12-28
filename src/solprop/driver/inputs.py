@@ -56,6 +56,7 @@ from solprop.nonlinear.optmat_rates import (
     bind_reference_field,
 )
 from solprop.nonlinear.responses import PlasmaResponse
+from solprop.nonlinear.solid_plasma import SolidPlasmaResponse
 from solprop.output.serialisation import _recorded_inline
 from solprop.pulses import (
     GaussianPulse,
@@ -919,6 +920,11 @@ def _check_rate_inputs(
     intensity's maximum and the polarisation the pulse's Jones vector, which a
     spectrum given as an array does not declare, so it is taken as linear there.
     """
+    solids = [
+        one for one in simulation.responses if isinstance(one, SolidPlasmaResponse)
+    ]
+    if solids and simulation.spatial_grid is not None:
+        _check_solid_polarisation(solids, _spatial_input_peak(simulation, initial)[1])
     rates = [
         one.rate
         for one in simulation.responses
@@ -940,6 +946,26 @@ def _check_rate_inputs(
         return
     for rate in rates:
         rate.check_input(peak, circular=circular)
+
+
+def _check_solid_polarisation(
+    solids: Sequence[SolidPlasmaResponse], circular: float
+) -> None:
+    """Refuse a solid's rate made for another polarisation (PROTOTYPE, SEP 5).
+
+    - ``circular``: the input's circular share ``|S3|/S0``. Only pure linear and pure
+      circular light have a rate. A rate that does not say its polarisation is linear.
+    """
+    for one in solids:
+        declared = getattr(one.laws.photoionisation, "polarisation", "linear")
+        wanted = 1.0 if declared == "circular" else 0.0
+        if abs(circular - wanted) > 1e-6:
+            msg = (
+                f"the ionisation rate of {one.gas} is for {declared} light, and the "
+                f"input's circular share |S3|/S0 is {circular:.6g}; only pure linear "
+                "and pure circular light have a rate"
+            )
+            raise DriverError(msg, parameter="initial")
 
 
 def _bind_spatial_rates(

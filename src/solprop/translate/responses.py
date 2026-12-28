@@ -2758,10 +2758,12 @@ def _compile_solid(
         constant(0.0),
     )
     factors = source_factors(build.grid, shock=shock)
+    # Frozen at the carrier where the undamped factors are.
+    omega = build.grid.omega if shock else np.full_like(build.grid.omega, laws.omega)
     return SolidPlasmaAssembly(
         (channel,),
         factors,
-        damping=damping_factor(build.grid.omega, factors.active, laws.collision_time),
+        damping=damping_factor(omega, factors.active, laws.collision_time),
     )
 
 

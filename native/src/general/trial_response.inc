@@ -2280,7 +2280,8 @@ void GeneralWorkspace::solid_population(const std::size_t node_count) {
       KOKKOS_LAMBDA(const std::size_t node, const std::size_t time) {
         const double square = squares(0, node, time);
         const double n = density(node, time);
-        const double produced = rates(node, time) * (1.0 - n / laws.units);
+        const double produced =
+            rates(node, time) * Kokkos::max(1.0 - n / laws.units, 0.0);
         const double drude = window(time) * laws.drive * n;
         const double work =
             square > 0.0 ? window(time) * laws.twice_gap * (produced / square) : 0.0;
@@ -2322,12 +2323,13 @@ void GeneralWorkspace::envelope_statistics(const std::size_t channel,
           double largest = 0.0;
           for (std::size_t time = 0; time < n_to; ++time)
             largest = Kokkos::max(largest, exposure(node, time) / units);
-          statistics(first_node + node, 2 * channel) =
-              -Kokkos::log1p(-Kokkos::min(largest, 1.0));
+          // Past full ionisation log1p gives NaN, which the statistics refuse.
+          statistics(first_node + node, 2 * channel) = -Kokkos::log1p(-largest);
         } else {
           statistics(first_node + node, 2 * channel) = exposure(node, n_to - 1);
         }
-        statistics(first_node + node, 2 * channel + 1) = peak;
+        // Per ionisable unit in a solid, as per atom in a gas.
+        statistics(first_node + node, 2 * channel + 1) = peak / units;
       });
 }
 

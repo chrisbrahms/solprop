@@ -11,6 +11,8 @@
 
 #include "solprop_native/runtime/cpu_execution.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -111,6 +113,13 @@ void Problem::validate() const {
                 (plasma.solid.size() == 8 && plasma.n_channels == 1 &&
                  plasma.solid_drude_factor.size() == dims.n_omega),
             "a solid's carriers require eight numbers, one channel and (n_omega,)");
+    require(plasma.solid.empty() ||
+                (std::ranges::all_of(plasma.solid,
+                                     [](const double value) {
+                                       return std::isfinite(value) && value >= 0.0;
+                                     }) &&
+                 plasma.solid[4] > 0.0),
+            "a solid's constants must be finite and non-negative, its density positive");
   }
 }
 

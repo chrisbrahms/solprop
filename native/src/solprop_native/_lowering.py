@@ -64,6 +64,7 @@ import solprop_native as _package
 
 from . import _core
 from ._device import (
+    _build_facts,
     _low_storage_flows,
     _on_device,
     crystal_host_blocks,
@@ -1316,6 +1317,12 @@ def _lower_envelope(native: _core.Problem, problem: PropagationProblem) -> None:
 
 def _lower_solid(native: _core.Problem, assembly: SolidPlasmaAssembly) -> None:
     """Fill a solid's constants and damped factor (PROTOTYPE, solprop SEP 5)."""
+    device = str(_build_facts().info["device_backend"])
+    if device not in ("none", "cuda"):
+        raise BackendError(
+            f"solprop-native has never run a solid's carriers on a {device.upper()} "
+            "device; use a CPU or CUDA build, or numpy_ref"
+        )
     values = assembly.channels[0].native_constants()
     if values is None:
         raise BackendError(

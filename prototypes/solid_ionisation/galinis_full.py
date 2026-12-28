@@ -13,12 +13,17 @@ from pathlib import Path
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 
 parser = argparse.ArgumentParser()
 parser.add_argument("paper", type=Path)
 parser.add_argument("figure", type=Path)
 parser.add_argument("runs", nargs="+")
+parser.add_argument("--per", choices=("wavelength", "frequency"), default="wavelength")
+parser.add_argument(
+    "--axis", action="store_true", help="on-axis spectra, not the beam's"
+)
 options = parser.parse_args()
 
 
@@ -34,11 +39,23 @@ def width(t, power, i):
     return right - left
 
 
+def spectra_of(file, planes):
+    """Return wavelength in m and the chosen spectra, per wavelength or frequency."""
+    if options.axis:
+        omega = file["omega"][:]
+        order = np.flatnonzero(omega > 0)[np.argsort(-omega[omega > 0])]
+        w = 2 * np.pi * 299792458 / omega[order]
+        s = np.abs(file["on_axis_field"][planes][..., order]) ** 2 / w**2
+    else:
+        w, s = file["wavelength"][:], file["spectrum"][planes]
+    return w, s * w**2 if options.per == "frequency" else s
+
+
 def levels(file, millimetres):
     """Return wavelength in um and log10 of the spectrum over its own peak."""
     i = int(np.argmin(abs(file["z"][:] - millimetres * 1e-3)))
-    s = file["spectrum"][i]
-    return file["wavelength"][:] * 1e6, np.log10(np.maximum(s / s.max(), 1e-12))
+    w, s = spectra_of(file, i)
+    return w * 1e6, np.log10(np.maximum(s / s.max(), 1e-12))
 
 
 figure = plt.figure(figsize=(13, 11), layout="constrained")
@@ -75,11 +92,19 @@ for k, item in enumerate(options.runs):
             if z[-1] < mm - 0.05:
                 continue
             i = int(np.argmin(abs(z - mm)))
-            p = power[i]
-            # Subpulses, not the few-fs beat of the blue light with the pump.
+            p, dt = power[i], t[1] - t[0]
+            # Subpulses, not the few-fs beat of the blue light with the pump: found on
+            # a trace smoothed over 30 fs, then placed at the largest sample nearby.
+            smooth = gaussian_filter1d(p, 0.030 / 2.355 / dt)
             found = find_peaks(
-                p, height=p.max() * 0.03, distance=int(0.12 / (t[1] - t[0]))
+                smooth, height=smooth.max() * 0.03, prominence=smooth.max() * 0.03
             )[0]
+            reach = int(0.03 / dt)
+            found = [
+                j - reach + int(p[j - reach : j + reach + 1].argmax())
+                for j in found
+                if reach <= j < len(p) - reach
+            ]
             text = ", ".join(
                 f"{t[j]:+.2f} ps {p[j] / 1e16:.2f} TW/cm2 {width(t, p, j) * 1e3:.0f} fs"
                 for j in found
@@ -90,13 +115,17 @@ for k, item in enumerate(options.runs):
                 continue
             w, s = levels(file, mm)
             axis.plot(w, s, color=f"C{k}", lw=1.2, label=label)
-            above = w[s > -7]
+            above = w[(s > -7) & (w > 0.4)]  # the index data start at 0.4 um
             blue = (w > 0.42) & (w < 0.75)
             print(
                 f"  spectrum {mm} mm: 1e-7 from {above.min():.3f} to {above.max():.2f} um, "
                 f"at 0.54/0.7/1.4/1.8 um "
                 + " ".join(f"{np.interp(x, w, s):.1f}" for x in (0.54, 0.7, 1.4, 1.8))
-                + f", blue peak {w[blue][s[blue].argmax()]:.3f} um"
+                + (
+                    f", blue peak {w[blue][s[blue].argmax()]:.3f} um"
+                    if find_peaks(s[blue], height=-7, prominence=0.1)[0].size
+                    else ", no blue peak"
+                )
             )
         if k == 0:
             image = maps[0].pcolormesh(
@@ -110,10 +139,10 @@ for k, item in enumerate(options.runs):
             )
             figure.colorbar(image, ax=maps[0], label="log₁₀ on-axis I (GW/cm²)")
             maps[0].set(ylim=(1.5, -1.5), ylabel="t (ps)", title=label)
-            s = file["spectrum"][:]
+            w, s = spectra_of(file, slice(None))
             image = maps[1].pcolormesh(
                 z,
-                w,
+                w * 1e6,
                 np.log10(np.maximum(s / s.max(axis=1, keepdims=True), 1e-9)).T,
                 vmin=-7,
                 vmax=0,

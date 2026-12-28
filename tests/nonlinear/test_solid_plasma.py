@@ -12,7 +12,13 @@ from scipy.integrate import solve_ivp
 
 pytest.importorskip("optmat.solid.ionisation")
 
-from optmat.solid.ionisation import KeldyshRate, SimpleAvalanche, solid_ionisation
+from optmat.solid.ionisation import (
+    DynamicalAvalanche,
+    KeldyshRate,
+    NoAvalanche,
+    SimpleAvalanche,
+    solid_ionisation,
+)
 
 from solprop.nonlinear.solid_plasma import carrier_density, solid_currents
 from solprop.translate.solid_plasma import damping_factor
@@ -86,3 +92,38 @@ def test_saturating_avalanche_against_direct_integration(peak, bound):
     assert reference.max() > 0.005
     np.testing.assert_allclose(share.max(), reference.max(), rtol=bound)
     np.testing.assert_allclose(share, reference, atol=bound * reference.max())
+
+
+def test_window_of_many_trapping_times():
+    """The closed form overflows in a 120 ps window with 150 fs traps."""
+    laws = solid_ionisation("SiO2", 800e-9, avalanche=NoAvalanche())
+    peaks = []
+    for window in (60e-12, 120e-12):
+        t = np.arange(-window / 2, window / 2, 4e-15)
+        a = 4e9 * np.exp(-2 * np.log(2) * (t / 5e-12) ** 2)
+        density = carrier_density(laws, a, 1e34 * (a / 4e9) ** 12, 4e-15)
+        assert np.all(np.isfinite(density))
+        peaks.append(density.max())
+    assert peaks[0] == pytest.approx(peaks[1], rel=1e-9)
+
+
+@pytest.mark.parametrize("step", [0.1e-15, 0.025e-15])
+def test_dynamical_avalanche_saturates(step):
+    """Unlimited, the density reached 17 times the units in this pulse."""
+    laws = solid_ionisation("SiO2", 800e-9, avalanche=DynamicalAvalanche())
+    t = np.arange(-150e-15, 150e-15, step)
+    top = np.sqrt(2 * 3e17 / (1.453 * epsilon_0 * c))
+    a = top * np.exp(-2 * np.log(2) * (t / 100e-15) ** 2)
+    knots = np.geomspace(1e8, 2 * top, 4000)
+    rate = np.interp(a, knots, laws.photoionisation.rate(knots))
+    share = carrier_density(laws, a[None], rate[None], step) / laws.density
+    assert share.max() == pytest.approx(0.9985, abs=2e-3)
+
+
+def test_loss_never_feeds_the_field():
+    """Past full ionisation, which only an unsaturated avalanche can reach."""
+    laws = solid_ionisation("SiO2", 800e-9, avalanche=SimpleAvalanche(saturates=False))
+    a = np.full((1, 4001), 3e10)
+    density, _, loss = solid_currents(laws, a, np.full(4001, 1e40), DT)
+    assert density.max() > laws.density
+    assert np.all(np.real(np.conj(a) * loss) >= 0)

@@ -14,7 +14,7 @@ the carriers' kinetic energy density u:
     \dot n &= (W + \Gamma n)(1 - n/N_0) - n/\tau_t \\
     \dot u &= P n - \Gamma \epsilon_c n - u/\tau_t
 
-where the factor on Gamma n applies to a saturating simple avalanche only,
+where the factor on Gamma n is left out by a simple avalanche with ``saturates=False``,
 with W the photoionisation rate, Gamma the impact rate per electron, P the Drude power
 per electron and epsilon_c the critical energy. Working with u and not the mean energy
 u/n avoids the singular 1/n of Deziel et al.'s Eq. 8, to which it is equivalent.
@@ -35,6 +35,9 @@ if TYPE_CHECKING:
     from optmat.solid.ionisation import SolidIonisation
 
 __all__ = ["SolidPlasmaResponse", "carrier_density"]
+
+_LARGEST_EXPONENT = 600.0
+"""Below the exponent at which a double overflows, with room for the source."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -148,7 +151,18 @@ def _saturating_share(
 def _linear(source: np.ndarray, growth: np.ndarray, dt: float) -> np.ndarray:
     """Solve dn/dt = source + growth * n from zero with one integrating factor."""
     exponent = _cumulative(growth, dt)
-    return np.exp(exponent) * _cumulative(source * np.exp(-exponent), dt)
+    if np.max(np.abs(exponent), initial=0.0) < _LARGEST_EXPONENT:
+        return np.exp(exponent) * _cumulative(source * np.exp(-exponent), dt)
+    # The same sum step by step: a window of many trapping times overflows the closed
+    # form, though the density itself is finite.
+    factor = np.exp(np.diff(exponent, axis=-1))
+    result = np.zeros_like(source)
+    for i in range(source.shape[-1] - 1):
+        result[..., i + 1] = (
+            factor[..., i] * (result[..., i] + 0.5 * dt * source[..., i])
+            + 0.5 * dt * source[..., i + 1]
+        )
+    return result
 
 
 def _dynamical_density(
@@ -162,8 +176,10 @@ def _dynamical_density(
     def slopes(n: np.ndarray, u: np.ndarray, i: int) -> tuple[np.ndarray, np.ndarray]:
         """Return the time derivatives at sample i."""
         mean = u / np.maximum(n, 1.0)
-        impacts = laws.dynamical_impact_rate(mean, amplitude[..., i]) * n
-        production = rate[..., i] * (1 - n / laws.density)
+        # Deziel's Eq. 10 takes the density of units still whole, optmat all of them.
+        left = 1 - n / laws.density
+        impacts = laws.dynamical_impact_rate(mean, amplitude[..., i]) * n * left
+        production = rate[..., i] * left
         return (
             production + impacts - removal * n,
             power[..., i] * n - impacts * critical[..., i] - removal * u,
@@ -173,9 +189,9 @@ def _dynamical_density(
     n, u = np.zeros(rate.shape[:-1]), np.zeros(rate.shape[:-1])
     for i in range(rate.shape[-1] - 1):
         dn, du = slopes(n, u, i)
-        n1, u1 = np.maximum(n + dt * dn, 0), np.maximum(u + dt * du, 0)
+        n1, u1 = np.clip(n + dt * dn, 0, laws.density), np.maximum(u + dt * du, 0)
         dn1, du1 = slopes(n1, u1, i + 1)
-        n = np.maximum(n + 0.5 * dt * (dn + dn1), 0)
+        n = np.clip(n + 0.5 * dt * (dn + dn1), 0, laws.density)
         u = np.maximum(u + 0.5 * dt * (du + du1), 0)
         density[..., i + 1] = n
     return density
@@ -206,7 +222,8 @@ def solid_currents(
     square = np.sum(np.abs(field_t) ** 2, axis=-2)
     density = carrier_density(laws, np.sqrt(square), rate, dt)
     drive = e**2 / laws.drude_mass * density[..., None, :] * field_t
-    produced = rate * (1 - density / laws.density)
+    # Never negative: an avalanche told not to saturate can pass full ionisation.
+    produced = rate * np.maximum(1 - density / laws.density, 0)
     per_square = np.divide(
         produced, square, out=np.zeros_like(square), where=square > 0
     )

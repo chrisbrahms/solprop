@@ -1020,7 +1020,7 @@ class StageSource:
             drive, loss, coarse_drive, coarse_loss = self._last_envelope
             assert coarse_drive is not None and coarse_loss is not None
             for factor, full, reduced in (
-                (assembly.factors.drude, drive, coarse_drive),
+                (assembly.drude, drive, coarse_drive),
                 (assembly.factors.loss, loss, coarse_loss),
             ):
                 fine += (

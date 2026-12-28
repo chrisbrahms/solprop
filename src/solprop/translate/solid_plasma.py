@@ -17,7 +17,6 @@ import numpy as np
 from scipy.constants import e
 
 from solprop._ownership import frozen_copy
-from solprop.nonlinear.solid_plasma import SolidPlasmaResponse
 from solprop.translate.chebyshev import PiecewiseChebyshev
 from solprop.translate.envelope_plasma import EnvelopePlasmaAssembly
 from solprop.translate.ionisation import RateTable, frozen_table
@@ -148,8 +147,3 @@ def damping_factor(
     turn = 1j * omega[active] * collision_time
     result[active] = turn / (1 + turn)
     return result
-
-
-def is_solid(response: object) -> bool:
-    """Whether a declared response is the solid prototype's."""
-    return isinstance(response, SolidPlasmaResponse)

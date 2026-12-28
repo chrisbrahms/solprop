@@ -764,14 +764,15 @@ def envelope_populations(
     """
     if isinstance(assembly, SolidPlasmaAssembly):
         # The largest density in the pulse, not the one left behind: traps empty it.
+        # Not clipped: the statistics stop a run that passes full ionisation. The rate
+        # is given per ionisable unit, as a gas's is per atom.
         channel = assembly.channels[0]
         amplitude = np.linalg.norm(field_t, axis=-2)
         rate = channel.rate(amplitude)
         density = carrier_density(channel.laws, amplitude, rate, dt)
         return (
-            np.minimum(density.max(axis=-1), channel.laws.density)[None]
-            / channel.laws.density,
-            rate.max(axis=-1)[None],
+            density.max(axis=-1)[None] / channel.laws.density,
+            rate.max(axis=-1)[None] / channel.laws.density,
         )
     fractions = np.empty((len(assembly.channels), len(field_t)))
     peaks = np.empty_like(fractions)

@@ -7,9 +7,11 @@ Written by Claude. 1055 nm, 1.3 ps, flat phase at the input face. Their paramete
 n2 6.5e-20 m^2/W used with n0 = 1.74, gap 6.5 eV, mass 1, collision time 0.1 fs,
 2.1e28 m^-3, recombination 1 ps, avalanche sigma I / gap, no Raman. The paper does not
 print the Keldysh prefactor (``--scale``: 2 is Keldysh's own, 1 is corrected), nor
-whether mass 1 is the reduced mass (assumed here). Its energy, duration and spot give
-900 GW/cm^2 where it prints 600, so energy and spot are arguments. The energy is that
-inside the crystal. The index is Zelmon et al. 1998 (doi:10.1364/AO.37.004933).
+whether mass 1 is the reduced mass (``--mass``: 0.5 is two carriers of mass 1). Its
+8.8 uJ, 1.3 ps and 25 um give 900 GW/cm^2 where it prints 600. Its Figs. 1(d) and 2(a)
+start at 28-29 um FWHM, so the spot is 28.7 um here, and ``--energy`` is that outside
+the crystal; the entrance face's loss leaves 8.06 uJ inside, 623 GW/cm^2.
+The index is Zelmon et al. 1998 (doi:10.1364/AO.37.004933).
 Raw output (full fields) goes to an HDF5 file.
 """
 
@@ -49,8 +51,8 @@ AVALANCHES = {
 }
 parser = argparse.ArgumentParser()
 parser.add_argument("output", type=Path)
-parser.add_argument("--energy", type=float, default=8.8e-6)
-parser.add_argument("--spot", type=float, default=25e-6, help="FWHM diameter, m")
+parser.add_argument("--energy", type=float, default=8.8e-6, help="outside, J")
+parser.add_argument("--spot", type=float, default=28.7e-6, help="FWHM diameter, m")
 parser.add_argument("--length", type=float, default=1.2e-2)
 parser.add_argument("--avalanche", choices=[*AVALANCHES, "off"], default="old")
 parser.add_argument("--no-drude", action="store_true", help="carriers carry no current")
@@ -81,6 +83,7 @@ yag = SellmeierGlass(
 index = float(np.real(yag.index(2 * np.pi * c / wavelength)))
 if abs(index - 1.8148) > 1e-3:
     parser.error(f"YAG's index at 1055 nm came out as {index}")
+inside = options.energy * 4 * index / (1 + index) ** 2
 # Their polarisation is 2 n0 n2 with n0 = 1.74, driving a field of index 1.815.
 responses = [KerrResponse(chi3_from_n2(6.5e-20 * 1.74 / index, index), thg=False)]
 if options.avalanche != "off":
@@ -111,7 +114,7 @@ result = prop_free(
     SpatialMedium(yag),
     responses,
     SpatialPulse(
-        GaussianPulse(wavelength=wavelength, fwhm=1.3e-12, energy=options.energy),
+        GaussianPulse(wavelength=wavelength, fwhm=1.3e-12, energy=inside),
         options.spot / np.sqrt(2 * np.log(2)),
     ),
     settings=SimulationSettings(
@@ -137,7 +140,7 @@ result = prop_free(
     boundary_check=BoundaryCheck(transverse_budget=1e-2),
     output=options.output,
 )
-print(vars(options))
+print(vars(options), f"inside {inside:.4g} J")
 energy = np.asarray(result["stats/energy"])
 z = np.asarray(result["z"]) * 1e3
 intensity = np.asarray(result["stats/peak_intensity"]) / 1e16
