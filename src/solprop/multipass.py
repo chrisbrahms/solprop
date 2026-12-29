@@ -143,16 +143,20 @@ class MultipassCell:
         spectrum: Callable[[np.ndarray], np.ndarray],
         energy: float,
         wavelength: float,
+        scale: float = 1.0,
     ) -> FieldPlane:
         """Return the entrance plane of pass 0: the eigenmode carrying `spectrum`.
 
         `spectrum(omega)` is the amplitude (any scale, optics convention, time from the
         window centre) at absolute angular frequency; the plane is scaled to `energy` (J).
+        `scale` multiplies the linear mode's radius: in a symmetric cell the stationary
+        beam keeps the mirror's curvature whatever the Kerr lens, so its radius is the one
+        free matching parameter.
         """
         size, curvature = self.eigenmode(wavelength)
 
         def _field(r: np.ndarray, omega: np.ndarray) -> np.ndarray:
-            w2 = size * 2 * math.pi * C / omega
+            w2 = scale**2 * size * 2 * math.pi * C / omega
             phase = 0.5 * omega / C * curvature * r[:, None] ** 2
             return (
                 spectrum(omega)

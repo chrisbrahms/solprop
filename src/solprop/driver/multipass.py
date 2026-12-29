@@ -37,8 +37,9 @@ from solprop.output import open_file
 from solprop.processing import field_plane
 from solprop.spatial import SpatialFlux, SpatialMedium
 from solprop.stepper import PIController
+from solprop.stepper.runge_kutta import RungeKutta
 
-__all__ = ["MultipassSimulation", "read_exit"]
+__all__ = ["MultipassSimulation", "read_exit", "second_moment_radius"]
 
 
 @dataclass(eq=False)
@@ -68,17 +69,26 @@ class MultipassSimulation:
         if not isinstance(launch.basis.space, RadialGrid):
             raise DriverError("this prototype runs cells on a radial grid only")
         self.space = launch.basis.space
-        self._stages: dict[tuple[int, float], _Stage] = {}
+        self._stages: dict[tuple[object, ...], _Stage] = {}
 
     def _stage(self, plate: Plate | None, length: float) -> _Stage:
         """Return the stage for a segment, built on first use."""
-        key = (id(plate.medium) if plate else 0, round(length, 12))
+        own = plate.responses if plate else self.responses
+        medium_id = id(plate.medium) if plate else 0
+        key = (medium_id, tuple(id(one) for one in own), round(length, 12))
         if key not in self._stages:
             medium = plate.medium if plate else self.cell.medium
             responses = list(plate.responses if plate else self.responses)
             settings = SimulationSettings(
+                # A segment is a few steps long: the multistep default restarts cold in
+                # every one (272 steps in a 1.5 mm plate against 7), and the default step
+                # cap, a fraction of the run, would otherwise set the step.
+                integrator=RungeKutta(),
+                dz_max=length,
+                dz_init=length / 8,
                 controller=self.controller,
-                n_save=2,
+                # The middle plane is the centre of a symmetric cell's inner gap.
+                n_save=3,
                 fields="planes",
                 field_planes=(-1,),
             )
@@ -146,12 +156,18 @@ class MultipassSimulation:
                     if last:
                         with open_file(folder / f"pass-{index:03d}.h5") as saved:
                             plane = field_plane(saved, source=source)
+                            peaks = saved["stats/peak_intensity"]
                     else:
                         plane = field_plane(run, source=source)
+                        peaks = run["stats/peak_intensity"]
+                    peak = float(np.max(peaks))
+                    kind = "plate_peak" if plate is not None else "ambient_peak"
+                    row[kind] = max(row.get(kind, 0.0), peak)
                     row[f"segment{number}_change"] = plane.energy() / before - 1
                     if plate is not None:
                         plane = self._face(plane, cell.medium, plate.face_transmission)
                 row["exit"] = plane.energy()
+                row["exit_radius"] = second_moment_radius(plane)
                 ledger.append(row)
                 (folder / "ledger.json").write_text(
                     json.dumps(ledger, indent=1), encoding="utf-8"
@@ -171,6 +187,14 @@ class MultipassSimulation:
         if not math.isclose(mirror.reflectance, 1.0):
             elements.append(Attenuator(mirror.reflectance))
         return transport(plane, elements)[0]
+
+
+def second_moment_radius(plane: FieldPlane) -> float:
+    """Return sqrt(2 <r^2>) of the fluence (m), the 1/e^2 radius of a Gaussian."""
+    space = plane.basis.space
+    fluence = np.sum(np.abs(plane.node_spectra()[:, 0]) ** 2, axis=-1)
+    weight = fluence * space.radial_weights
+    return math.sqrt(2 * np.sum(weight * space.r**2) / np.sum(weight))
 
 
 def read_exit(folder: Path | str, index: int, cell: MultipassCell) -> FieldPlane:

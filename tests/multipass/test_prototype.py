@@ -13,6 +13,7 @@ from solprop.driver.multipass import MultipassSimulation, read_exit
 from solprop.grid import FieldGrid, RadialGrid
 from solprop.multipass import CellMirror, MultipassCell, Plate
 from solprop.nonlinear.responses import KerrResponse
+from solprop.optics import TaylorPhase
 from solprop.physdata.nonlinear_data import chi3_from_n2
 from solprop.spatial import SpatialMedium
 from solprop.stepper import PIController
@@ -53,11 +54,47 @@ def test_empty_cell_mode_matches_closed_form():
 
 
 def test_passes_reverse_the_plates():
-    c = cell((Plate(GLASS, 1e-3, 0.03), Plate(GLASS, 2e-3, 0.1)))
-    assert (
-        c.segments(1) == c.segments(0)[::-1]
-        or [s.length for s in c.segments(1)] == [s.length for s in c.segments(0)][::-1]
+    first, second = Plate(GLASS, 1e-3, 0.03), Plate(GLASS, 2e-3, 0.1)
+    c = cell((first, second))
+    assert [s.plate for s in c.segments(0)] == [None, first, None, second, None]
+    assert [s.plate for s in c.segments(1)] == [None, second, None, first, None]
+    assert [s.length for s in c.segments(1)] == pytest.approx(
+        [0.088, 2e-3, 0.069, 1e-3, 0.03]
     )
+
+
+def test_plates_with_different_responses_do_not_share_a_stage():
+    kerr = KerrResponse(chi3_from_n2(2.5e-20, 1.45), thg=False)
+    plates = (Plate(GLASS, 1e-3, 0.03), Plate(GLASS, 1e-3, 0.1, (kerr,)))
+    sim = MultipassSimulation(cell(plates), launch=launch(cell(plates)))
+    assert sim._stage(plates[0], 1e-3) is not sim._stage(plates[1], 1e-3)
+
+
+def test_each_reflection_takes_its_own_coating(tmp_path):
+    """Passes 0, 1, 2 end on the second, first and second mirror; GDD and glass add up."""
+    gdd = (-500e-30, 200e-30)
+    mirrors = tuple(
+        CellMirror(0.1, TaylorPhase((0.0, 0.0, g), WAVELENGTH), model_error=1e-2)
+        for g in gdd
+    )
+    c = MultipassCell(mirrors, 0.19, 3, AIR, (Plate(GLASS, 2e-3, 0.03),))
+    start = launch(c)
+    sim = MultipassSimulation(c, launch=start)
+    sim.run(tmp_path / "cell")
+    weight = start.basis.space.radial_weights[:, None]
+    x = start.omega - OMEGA0
+    use = np.abs(x) < 0.05e15
+    for index, expected in ((0, 200e-30), (1, -300e-30), (2, None)):
+        end = read_exit(tmp_path / "cell", index, c)
+        if expected is None:
+            continue
+        back = sim.reflect(end, index)
+        product = np.sum(
+            weight * start.node_spectra()[:, 0].conj() * back.node_spectra()[:, 0],
+            axis=0,
+        )
+        fit = np.polyfit(x[use] * 1e-15, np.unwrap(np.angle(product[use])), 2)
+        assert 2 * fit[0] * 1e-30 == pytest.approx(expected, rel=0.02)
 
 
 @pytest.mark.parametrize("plated", [False, True])
