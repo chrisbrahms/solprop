@@ -26,6 +26,7 @@ from solprop._display import Displayed, line
 from solprop.backends.protocol import Backend
 from solprop.backends.registry import select
 from solprop.backends.session import Start
+from solprop.coupling.port import CouplingLaunch
 from solprop.crystal.launch import CrystalLaunch
 from solprop.driver.inputs import (
     _borrowed_input,
@@ -279,7 +280,12 @@ class SimulationRunner(Displayed):
 
     def run(
         self,
-        initial: Pulse | SpatialPulse | SpatialPulseSum | np.ndarray | CrystalLaunch,
+        initial: Pulse
+        | SpatialPulse
+        | SpatialPulseSum
+        | np.ndarray
+        | CouplingLaunch
+        | CrystalLaunch,
         *,
         output: Output | Path | str | None = None,
         configuration: Mapping[str, object] | None = None,
@@ -424,7 +430,12 @@ class SimulationRunner(Displayed):
 
     def _load(
         self,
-        initial: Pulse | SpatialPulse | SpatialPulseSum | np.ndarray | CrystalLaunch,
+        initial: Pulse
+        | SpatialPulse
+        | SpatialPulseSum
+        | np.ndarray
+        | CouplingLaunch
+        | CrystalLaunch,
         *,
         output: Output | Path | str | None,
         configuration: Mapping[str, object] | None,

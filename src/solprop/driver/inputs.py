@@ -1050,10 +1050,17 @@ def _bound_rates(
 
 
 def _borrowed_input(
-    initial: Pulse | SpatialPulse | SpatialPulseSum | np.ndarray | CrystalLaunch,
+    initial: Pulse
+    | SpatialPulse
+    | SpatialPulseSum
+    | np.ndarray
+    | CouplingLaunch
+    | CrystalLaunch,
     *,
     stated: bool,
-) -> Pulse | SpatialPulse | SpatialPulseSum | np.ndarray | CrystalLaunch:
+) -> (
+    Pulse | SpatialPulse | SpatialPulseSum | np.ndarray | CouplingLaunch | CrystalLaunch
+):
     """Return a runner's input as its private derived simulation may take it, uncopied.
 
     A derived simulation copies an array so that its record and its run outlive the
